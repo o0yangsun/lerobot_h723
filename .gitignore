@@ -1,0 +1,36 @@
+# ── Python ──────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# ── 虚拟环境 ─────────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── 运行时状态（随机器 / 会话变化，不入库）───────────────
+# car_tick_ms.json 存的是「上次读到车端 tick_ms 的基准」，
+# 用来判断两次读数之间车端有没有复位 —— 纯运行时状态。
+.calib/car_tick_ms.json
+.calib/last_dataset.txt
+# probe_car_state.py 早期版本把基准存在脚本旁边，同名文件一并忽略
+.car_tick_ms.json
+
+# ── 采集/调试产物 ────────────────────────────────────────
+.camtest/
+datasets/
+*.log
+
+# ── 编辑器 / 系统 ────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
