@@ -43,4 +43,4 @@ Do not run motion-producing examples without reviewing the hardware setup, joint
 
 ## Licensing
 
-A repository-wide license has not yet been confirmed. Public visibility alone does not grant permission to redistribute or modify the code.
+Maintainer-owned code is licensed under [Apache-2.0](LICENSE). Third-party components retain their applicable licenses.
