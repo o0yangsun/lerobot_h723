@@ -537,14 +537,14 @@ def main() -> int:
     g4 = [struct.unpack("<i", d4[-1][i * 4 : i * 4 + 4])[0] / 10000 for i in range(6)]
     check("affine: joint_1 = -2*0.3+0.5 = -0.1（反向+偏移）", abs(g4[0] - (-0.1)) < 1e-4, f"{g4[0]:.4f}")
     check("affine: 未定义的 joint_3 走恒等映射 = 0.3", abs(g4[2] - 0.3) < 1e-4, f"{g4[2]:.4f}")
-    robot4.send_action({"joint_2.pos": 0.4})
-    d4 = decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET)
-    check("affine missing key reuses follower target, not double mapping",
-          abs(struct.unpack("<i", d4[-1][:4])[0]/10000 + 0.1) < 1e-4)
-    robot4.send_action({"joint_1.pos": float("nan"), "joint_2.pos": 0.4})
-    d4 = decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET)
-    check("affine nonfinite key reuses follower target",
-          abs(struct.unpack("<i", d4[-1][:4])[0]/10000 + 0.1) < 1e-4)
+    for bad in ({"joint_2.pos":0.4}, {**{f"joint_{i}.pos":0.3 for i in range(1,7)}, "joint_1.pos":float("nan")}):
+        before = len(decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET))
+        try:
+            robot4.send_action(bad)
+        except ValueError:
+            check("invalid affine action rejected atomically", len(decode_written(robot4.link._ser,F.ID_FOLLOWER_TARGET))==before)
+        else:
+            check("invalid affine action rejected atomically", False)
     robot4.disconnect()
     robot4.connect()
     check("reconnect invalidates previous observation and command", not robot4._has_obs and not robot4._has_cmd)
@@ -592,7 +592,7 @@ def main() -> int:
     check("robot.cameras 里也是两个", set(robotc.cameras) == {"front", "wrist"}, str(list(robotc.cameras)))
 
     # ---------------------------------------------------------------- 主臂
-    teleop = pkg.ArmH723Leader(pkg.ArmH723LeaderConfig(port="FAKE_LEADER", id="tl"))
+    teleop = pkg.ArmH723Leader(pkg.ArmH723LeaderConfig(port="FAKE_LEADER", id="tl", joint_names=[f"joint_{i}" for i in range(1,7)]))
     check("主臂默认 7 路（6 关节 + 夹爪）",
           teleop.joint_names == [f"joint_{i}" for i in range(1, 7)] + ["gripper"],
           str(teleop.joint_names))
