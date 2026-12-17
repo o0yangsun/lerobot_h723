@@ -1298,6 +1298,12 @@ class ArmH723Follower(Robot):
         if lle is None:
             return _fin("leader_not_connected")
 
+        # The dual-arm routine has its own direct leader writes, automatic
+        # torque enable and gripper policy, not just follower.send_action.
+        # Keep this historical path unavailable on the review candidate
+        # until its coupled fault/authority behavior is independently tested.
+        return _fin("review_dual_home_blocked")
+
         nest = getattr(leader, "home_nest_deg", None)
         if not nest:
             logger.warning("%s 没有巢位（主臂连接时没读到姿态？）⇒ 跳过回巢", self)
