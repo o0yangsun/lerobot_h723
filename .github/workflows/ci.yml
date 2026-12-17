@@ -18,6 +18,7 @@ jobs:
       - run: python examples/selftest_shared_wire.py
       - run: python examples/selftest_legacy_tool_guards.py
       - run: python examples/selftest_upstream_loss.py
+      - run: python examples/selftest_follower_loss.py
       - run: python examples/selftest_protocol.py
       - run: python examples/selftest_middleware.py
       - run: python examples/selftest_safety_guards.py
