@@ -100,6 +100,11 @@ def check_key_alignment(robot, teleop, strict: bool = False) -> tuple[list[str],
     """
     rk = set(robot.action_features)
     tk = set(teleop.action_features)
+    if pos_key(GRIPPER_NAME) in rk & tk:
+        robot_mode = getattr(getattr(robot, "config", None), "gripper_control", None)
+        teleop_mode = getattr(getattr(teleop, "config", None), "gripper_control", None)
+        if robot_mode is not None and teleop_mode is not None and robot_mode != teleop_mode:
+            raise ValueError(f"Gripper action semantics mismatch: robot={robot_mode}, teleop={teleop_mode}")
     only_robot = sorted(rk - tk)
     only_teleop = sorted(tk - rk)
 
