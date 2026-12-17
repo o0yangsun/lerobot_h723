@@ -10,4 +10,4 @@ Do not run motion-producing examples in CI. Changes to frame layouts, coordinate
 
 请保留现有技术交接记录，明确单位、测试条件及证据等级。未经真机验证，不要将静态分析标记为实测通过。
 
-Confirm contribution licensing with the maintainer before submitting code.
+Contribute only code you have the right to submit under Apache-2.0; preserve applicable third-party notices.
