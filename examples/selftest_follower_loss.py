@@ -77,6 +77,29 @@ except Exception as e:
     errors.append("home escaped exception: "+type(e).__name__)
 if len(link.written)!=1: errors.append("home did not stop after first target: "+str(len(link.written)))
 robot.disconnect()
+# Fresh wire data does not make an old decoded relative-limit base fresh.
+robot,link=pair(max_relative_target=0.2)
+robot.last_frame_mono=time.perf_counter()-10
+link.ts=time.perf_counter()
+refused("fresh packet / stale decoded base",lambda: robot.send_action(ACTION),link)
+robot.disconnect()
+
+# Default observation path must not silently return stale dataset state.
+robot,link=pair()
+link.ts=time.perf_counter()-10
+refused("default stale observation",robot.get_observation,link)
+robot.disconnect()
+
+# Recheck freshness immediately before transmission, not just at method entry.
+robot,link=pair()
+original=robot.limits.clamp
+def expire_during_calculation(name,val):
+    link.ts=time.perf_counter()-10
+    return original(name,val)
+robot.limits.clamp=expire_during_calculation
+refused("feedback expires during mapping",lambda: robot.send_action(ACTION),link)
+robot.disconnect()
+
 # Dual-arm home has a separate leader transmission path. A deliberately
 # frozen review candidate must not touch either link, even with fresh data.
 from types import SimpleNamespace
