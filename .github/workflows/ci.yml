@@ -15,6 +15,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install pyserial draccus numpy
       - run: python examples/selftest_current_wire.py
+      - run: python examples/selftest_shared_wire.py
       - run: python examples/selftest_protocol.py
       - run: python examples/selftest_middleware.py
       - run: python examples/selftest_safety_guards.py
