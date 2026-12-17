@@ -613,29 +613,31 @@ class ArmH723Follower(Robot):
     def disconnect(self) -> None:
         if self.link is None:
             return
-        # ⚠️ 本链路的「停发」不是刹车：车端固件会把【最后写入的目标】一直重发给电机
-        #   （DMmotor_task.c:476-485，1 kHz 无条件执行）。若此刻还没走到那个目标，
-        #   断开后它会继续走完。
-        #   ⇒ 断开前补发一帧「目标 = 当前位置（目标帧）」把终点钉在这里。
-        #      因为固件会持续重发该目标，只发一帧就够，之后无需再管。
-        #   （等价于主臂侧的 0x63 HOLD，见 arm_h723_leader.disconnect 的注释。）
+        # Graceful close differs from an unexpected communication outage.
+        # Preserve the existing current-position hold only with a fresh decoded
+        # observation and a command sent during this session. Never turn the
+        # 0/1 feedback state into a signed gripper effort command.
         try:
-            if self._has_obs:
+            age = time.perf_counter() - self.last_frame_mono
+            if (self._has_obs and self._has_cmd and self.last_frame_mono > 0
+                    and 0 <= age <= self.config.max_stale_s):
                 self.link.send(
                     build_frame(
                         ID_FOLLOWER_TARGET,
                         encode_follower_target(
                             list(self._last_obs_pos_rad),
-                            gripper=self._last_obs_gripper,
+                            gripper=self._last_cmd_gripper,
                             control_state=self.config.control_state,
                             process_state=self.config.pc_ctrl_process_state,
                         ),
                     )
                 )
-                time.sleep(0.05)   # 给固件一点时间把这一帧解析进 receive_pc_cmd_arm_msg_data
-                logger.debug("%s disconnect：已下发「保持在当前位置」", self)
+                time.sleep(0.05)
+                logger.debug("%s disconnect: fresh position hold; preserve last sent gripper command", self)
+            else:
+                logger.warning("%s disconnect: no fresh observation or session command; leave firmware cache unchanged", self)
         except Exception as e:  # noqa: BLE001
-            logger.warning("%s disconnect 时下发「保持在当前位置」失败：%s", self, e)
+            logger.warning("%s disconnect hold failed: %s", self, e)
         self.link.close()
         self.link = None
         for cam in self.cameras.values():
