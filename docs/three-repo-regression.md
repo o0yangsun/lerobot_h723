@@ -20,8 +20,8 @@ These are exact review commits, not a released or flashed firmware combination.
 
 | Component | Review branch | Tested or candidate revision | Evidence |
 | --- | --- | --- | --- |
-| Vehicle | review/pc-command-watchdog | 905cce375cb0b18a2c48882bb5029f4960881780 | [host CI](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50166089248), [cross-build](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50166089318) |
-| Leader | review/wire-regression | 52c95d6d4c8adb4059b1b52f869b83c35c094ea0 | [host CI](https://github.com/o0yangsun/UserController/actions/runs/50165750325), [cross-build](https://github.com/o0yangsun/UserController/actions/runs/50165750419) |
+| Vehicle | review/pc-command-watchdog | 27666d56a28b8a95e17a99553c5dafe133d43284 | [host CI](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50168611882), [Debug/Release cross-build](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50168612044) |
+| Leader | review/wire-regression | d9cc0dc70b5a4d55053c496f3e84c30fd2296dd4 | [host CI](https://github.com/o0yangsun/UserController/actions/runs/50168385756), [Debug/Release cross-build](https://github.com/o0yangsun/UserController/actions/runs/50168385742) |
 | Python | review/latest-protocol | 162e8b9b0d31282d907bd50b0e11211b4b218e43 | [selftests, package and actual upstream CLI/preflight CI](https://github.com/o0yangsun/lerobot_h723/actions/runs/50166030653) |
 
 Both firmware CMake projects have now compiled and linked on Linux using ARM GCC in Debug configuration. The vehicle linked CtrBoard-H7_ALL.elf (FLASH 231772 bytes, 22.10%; RAM_D1 251320 bytes, 76.70%). The leader linked STM32H7232_UserController.elf (FLASH 57976 bytes, 5.53%; RAM_D1 95792 bytes, 29.23%). These are linker-reported region usage, not runtime stack or heap high-water measurements. The review-only watchdog and stream models are not integrated into the production control tasks. Build evidence is not hardware validation.
@@ -46,7 +46,18 @@ Before motor integration:
 - Owner confirmed the vehicle keeps the last accepted complete command during link loss, including gripper effort. Validate that behavior with representative payloads; it is not an emergency stop. Recovery authorization and target-transition policy remain unapproved.
 - Establish receive-event ownership, arrival timestamps, ISR/task synchronization, overflow and epoch handling; validate all vehicle IDs, not just arm frames.
 - Define explicit rearm/authority policy and prevent pre-timeout targets from becoming live after reconnect.
-- Complete Debug cross-builds passed at the pinned revisions above. Verify actual hardware USB split/coalesced behavior, FreeRTOS scheduling and runtime memory use, emergency stop, payload behavior, calibrated CAD axes and collisions.
+- Complete Debug and Release cross-builds passed at the pinned revisions above. Verify actual hardware USB split/coalesced behavior, FreeRTOS scheduling and runtime memory use, emergency stop, payload behavior, calibrated CAD axes and collisions.
 - Pin the operator's installed LeRobot version/commit and test record/teleoperate integration with hardware only under supervised conditions.
 
 No merge, flash or production deployment has been performed.
+
+## Release build follow-up
+
+Both Debug and Release matrix jobs passed at the firmware revisions listed above. ARM GCC 13.2.1, CMake 4.0.3, Ninja 1.11.1.4 on Ubuntu 24.04; original project flags retained. Release uses -Ofast; neither floating-point behavior nor hardware timing was validated by compilation.
+
+| Release linker region | Vehicle | Leader |
+| --- | --- | --- |
+| FLASH | 164144 B (15.65%) | 61256 B (5.84%) |
+| RAM_D1 | 250824 B (76.55%) | 95768 B (29.23%) |
+
+Release memory values were read from the successful jobs on vehicle revision aabcf95a7243e3e31e06410c9ef6d59120f8e1b9 ([log](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50168403902)) and leader revision d9cc0dc70b5a4d55053c496f3e84c30fd2296dd4 ([log](https://github.com/o0yangsun/UserController/actions/runs/50168385742)). The vehicle subsequently added Easy Button license/provenance documents and passed both builds again. These figures do not measure runtime memory headroom. No firmware binary was distributed or flashed.
