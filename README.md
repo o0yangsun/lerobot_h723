@@ -4,6 +4,11 @@
 
 [English overview](README.en.md) · [Apache-2.0](LICENSE) · [Contributing](CONTRIBUTING.md)
 
+> **当前开源审查入口**：[中英文部署与复现指南](docs/deployment.md) · [三仓库 CI 证据](docs/three-repo-regression.md) · [第三方许可证清单](docs/firmware-third-party-audit.md) · [发布检查清单](docs/release-checklist.md)。
+>
+> 两套固件已通过 Debug/Release 完整编译，通信回归及真实 LeRobot CLI 离线预检已有 CI 证据。下文历史真机记录及 HIL 示例不代表当前审查版本已经真机验收；尤其旧夹爪 0/1 线协议描述不适用于当前有符号力矩协议。未完成脚本核对及独立安全验收前，不执行运动、调试器写入或烧录。断流保持最后有效指令不等于急停。
+
+
 关联固件：[主臂 UserController/vla](https://github.com/o0yangsun/UserController/tree/vla) · [车端 Engineering_Robot_H723_/vla](https://github.com/o0yangsun/Engineering_Robot_H723_/tree/vla)
 
 让 **LeRobot** 驱动「自定义控制器（主臂）+ 车端（从臂）」的中间层。
@@ -281,7 +286,7 @@ pip install -e /path/to/lerobot_h723
 ```
 
 本包**刻意没有**把 `lerobot` 写进依赖：你本机的 lerobot 多半是源码/editable 装的，
-写进去可能被 pip 换成 PyPI 版本。只依赖 `pyserial`。
+写进去可能被 pip 换成 PyPI 版本。运行依赖见 `pyproject.toml`（当前为 pyserial 和 numpy）。
 
 ### 不用改 lerobot 源码
 
