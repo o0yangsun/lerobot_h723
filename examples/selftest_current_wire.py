@@ -43,6 +43,20 @@ def main():
         payload = encode_follower_target([x / 10000 for x in pos], gripper=cmd)
         assert payload == struct.pack("<6ibBB", *pos, cmd, 1, 0)
         assert len(build_frame(0x21, payload)) == 33
+    for fn, args in (
+        (decode_leader_uplink, (bytes(26),)),
+        (encode_leader_target, ([0.0] * 5,)),
+        (encode_follower_target, ([0.0] * 7,)),
+        (encode_follower_target, ([0.0] * 6, 101)),
+        (encode_follower_target, ([0.0] * 6, -101)),
+        (encode_follower_target, ([0.0] * 6, 0.5)),
+    ):
+        try:
+            fn(*args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{fn.__name__} accepted invalid input")
     print("Current wire contract checks passed (Python only; no hardware).")
 
 if __name__ == "__main__":
