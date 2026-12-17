@@ -47,3 +47,4 @@ jobs:
       - run: python -m pip install lerobot
       - run: python -m pip install -e .
       - run: python examples/check_upstream_compatibility.py
+      - run: python examples/check_upstream_cli.py
