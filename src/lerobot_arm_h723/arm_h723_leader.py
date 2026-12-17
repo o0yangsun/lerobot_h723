@@ -148,8 +148,8 @@ class ArmH723LeaderConfig(TeleoperatorConfig):
     # ── 读取 ──
     # 一帧数据超过这个年龄就认为链路断了（固件 ~16 ms 一帧，0.2 s 有 ~12 帧余量）
     max_stale_s: float = 0.2
-    # 读到过期数据时：True = 返回上一次的有效值（让采集继续），False = 抛异常
-    hold_last_on_stale: bool = True
+    # Deprecated compatibility field; get_action never returns stale motion actions.
+    hold_last_on_stale: bool = False
 
     # ── 驱动主臂（HIL 用）──
     # False ⇒ feedback_features 返回 {}，lerobot 会认为主臂"不可被驱动"，
@@ -564,63 +564,28 @@ class ArmH723Leader(Teleoperator):
             raise DeviceNotConnectedError(f"{self} 未连接")
         assert self.link is not None
 
-        got = self.link.latest(ID_LEADER_UP)
-        if got is None:
-            # ★ 从未收到过帧 ⇒ **必须报错，不能返回构造值**。
-            #   返回的会是 self._last_action 的初值（全 0），而 passthrough 下
-            #   0 会被当成"主臂停在 0°"，从臂会直接奔向零位 —— 重载工业臂上这是事故。
-            #   "沿用上次值"只在确实有过一次真实读数时才有意义。
-            raise DeviceNotConnectedError(
-                f"{self} 还没收到任何 0x60 帧 —— 拒绝返回占位值（否则会被当成"
-                "「主臂停在 0°」下发，让从臂奔向零位）。请检查：主臂板串口/USB 是否正常、"
-                "AlgorithmTask 里是否调用了 usb_pc_service()、串口号是否与从臂搞反。"
-            )
-
-        ts, data = got
-        age = time.perf_counter() - ts
-        if age > self.config.max_stale_s:
-            if not self.config.hold_last_on_stale:
-                raise DeviceNotConnectedError(
-                    f"{self} 数据过期 {age * 1e3:.0f} ms（阈值 {self.config.max_stale_s * 1e3:.0f} ms）"
-                )
-            # ★★ 关键补充：**收到过帧 ≠ 成功解码过**。
-            #   若这一帧在第一次读之前就已经过期（USB 刚枚举好就抖一下），
-            #   走下面的"沿用上次值"会返回 _last_measured 的初值 = 全 0，
-            #   而 passthrough 下全 0 会被当成「主臂停在 0°」⇒ 从臂奔向零位。
-            #   ⇒ 判据必须是「从未成功解码过」，而不是「从未收到过帧」。
-            #   注：last_frame_mono 只在成功解码时被赋值（见下面 decode 段）。
-            if self.last_frame_mono == 0.0:
-                raise DeviceNotConnectedError(
-                    f"{self} 收到过 0x60 帧但从未成功解码（第一次读时已过期 {age * 1e3:.0f} ms）"
-                    " —— 拒绝返回占位值（全 0 会被当成「主臂停在 0°」，让从臂奔向零位）。"
-                    "请检查主臂板是否稳定上报，或把 max_stale_s 调大。"
-                )
-            # 曾经成功解码过、只是暂时过期 ⇒ 沿用上一个**真实测量值**。
-            # 采集时宁可"停顿"也不要中断整条 episode，但把这件事记下来，事后能查。
-            #
-            # ★★ 这里必须用 **WARNING**，不能是 debug：
-            #   一旦走过这条分支，下发的目标就**冻结在上一帧**，
-            #   操作手看到的正是"**我拖了主臂，从臂不动**"。
-            #   所以这是那个现象的唯一现场证据。为了不刷屏，只在断流**开始**时打一条，
-            #   恢复时再打一条（带总时长）。
-            if self._stale_since is None:
-                self._stale_since = time.perf_counter()
-                logger.warning(
-                    "%s ★数据断流开始：已 %.0f ms 没收到新的 0x60（阈值 %.0f ms）"
-                    " ⇒ 下发的目标冻结在上一帧，从臂表现为【停住不动】。"
-                    "请对照同一时刻从臂侧有没有同样的告警：只有主臂报 ⇒ 查主臂板/USB；"
-                    "两侧都报 ⇒ 查 USB 控制器/供电。",
-                    self, age * 1e3, self.config.max_stale_s * 1e3,
-                )
-            return dict(self._last_measured)
-
-        # 数据恢复（之前断流过）
+        # RobotAction is a plain dictionary: upstream LeRobot cannot distinguish
+        # a cached measurement from a new command. Never export stale actions,
+        # including when an old configuration sets hold_last_on_stale=True.
+        # A detected outage is latched for this connection; reconnect is only
+        # a software reset, not authorization for physical recovery.
         if self._stale_since is not None:
-            logger.warning("%s ★数据断流结束：共断流 %.2f s，已恢复跟随",
-                           self, time.perf_counter() - self._stale_since)
-            self._stale_since = None
-
-        up = decode_leader_uplink(data)
+            raise DeviceNotConnectedError(f"{self} action stream latched after loss; restart under supervised recovery")
+        got = self.link.latest(ID_LEADER_UP)
+        now = time.perf_counter()
+        age = now - got[0] if got is not None else float("inf")
+        if (got is None or not math.isfinite(age) or age < 0
+                or not math.isfinite(self.config.max_stale_s)
+                or self.config.max_stale_s <= 0 or age > self.config.max_stale_s):
+            self._stale_since = now
+            logger.warning("%s leader feedback unavailable/stale: refusing cached motion action", self)
+            raise DeviceNotConnectedError(f"{self} no fresh 0x60; action stream latched")
+        ts, data = got
+        try:
+            up = decode_leader_uplink(data)
+        except ValueError as e:
+            self._stale_since = now
+            raise DeviceNotConnectedError(f"{self} invalid 0x60; action stream latched") from e
         self._trace_up(up)
         self.last_locked = up.locked
         self.last_frame_mono = ts
