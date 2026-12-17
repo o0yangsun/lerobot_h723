@@ -645,7 +645,7 @@ def main() -> int:
     _ser_follower = robot.link._ser                     # type: ignore[union-attr]
     teleop.disconnect()
     robot.get_observation()  # refresh decoded feedback immediately before graceful close
-    robot.disconnect()
+    robot.disconnect(hold_position=True)
 
     _ids_le = []
     for _blob in _ser_leader.written[_n_before:]:
