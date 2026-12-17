@@ -53,7 +53,7 @@ from .frame import (
     encode_leader_target,
     gripper_torque_from_rad,
 )
-from .joints import DEFAULT_LEADER_NAMES, GRIPPER_NAME, pos_key
+from .joints import DEFAULT_LEADER_NAMES, JOINT_NAMES_6, GRIPPER_NAME, pos_key
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +242,8 @@ class ArmH723Leader(Teleoperator):
         self.config = config
 
         names = list(config.joint_names) if config.joint_names else list(DEFAULT_LEADER_NAMES)
+        if names not in (JOINT_NAMES_6, DEFAULT_LEADER_NAMES):
+            raise ValueError("Invalid leader wire channel layout")
         self.joint_names = names
         # 夹爪通道下标（None = 本次没配夹爪通道，退回 6 路行为）
         self._gripper_idx: int | None = (
@@ -590,19 +592,13 @@ class ArmH723Leader(Teleoperator):
         self.last_locked = up.locked
         self.last_frame_mono = ts
 
-        if len(up.joint_rad) < len(self.joint_names) and not self._warned_missing_channel:
-            logger.warning(
-                "%s 帧里只有 %d 路关节，但配置了 %d 路 —— 多出来的通道将保持为 0。"
-                "固件扩到 7 路后本警告会自动消失（解析是长度驱动的）。",
-                self,
-                len(up.joint_rad),
-                len(self.joint_names),
-            )
-            self._warned_missing_channel = True
+        if len(up.joint_rad) < len(self.joint_names):
+            self._stale_since = now
+            raise DeviceNotConnectedError("Missing configured leader channel; action stream latched")
 
         action: RobotAction = {}
         for i, name in enumerate(self.joint_names):
-            raw = float(up.joint_rad[i]) if i < len(up.joint_rad) else 0.0
+            raw = float(up.joint_rad[i])
             # ★ 夹爪通道：把弧度换算成 0/1 的两态，保持两侧键语义一致。
             #   ⚠️ 换算前先把**原始弧度**存下来 —— 0x61 下发时必须用弧度，
             #      0/1 写过去会让舵机奔向 0 或 1 rad（模拟环节 9 抓到过）。
