@@ -355,6 +355,7 @@ class ArmH723Follower(Robot):
         self._last_cmd_rad: list[float] = [0.0] * FOLLOWER_WIRE_JOINTS
         self._last_cmd_gripper: int = GRIPPER_OPEN
         self._has_obs = False
+        self._has_cmd = False
         self._warned_missing_key = False
         # 跟差告警的限频时间戳（见 send_action）
         self._lag_warn_at: float = 0.0
@@ -396,12 +397,9 @@ class ArmH723Follower(Robot):
                 js = JointMapSet.load(path)
                 logger.info("已加载主从映射标定：%s\n%s", path, js.describe())
                 return js
-            logger.warning(
-                "mapping_mode=affine 但找不到标定文件 %s —— 退化为 passthrough（恒等映射）。"
-                "请先跑 examples/calibrate_mapping.py 生成它。",
-                path,
-            )
-            return JointMapSet.passthrough(self.wire_joints)
+            raise FileNotFoundError(f"mapping_mode=affine requires calibration file: {path}")
+        if cfg.mapping_mode != "passthrough":
+            raise ValueError(f"Unknown mapping_mode: {cfg.mapping_mode!r}")
         return JointMapSet.passthrough(self.wire_joints)
 
     def _build_camera_configs(self) -> dict[str, CameraConfig]:
@@ -551,6 +549,11 @@ class ArmH723Follower(Robot):
         if self.link is not None:
             raise DeviceAlreadyConnectedError(f"{self} 已连接")
 
+        # A previous USB session cannot authorize motion in a new one.
+        self._has_obs = False
+        self._has_cmd = False
+        self.last_frame_mono = 0.0
+        self._stale_since = None
         self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
         for cam in self.cameras.values():
             cam.connect()
@@ -803,24 +806,17 @@ class ArmH723Follower(Robot):
         targets_rad: list[float] = []
         for i, name in enumerate(self.wire_joints):
             key = pos_key(name)
-            if key in action:
-                raw = float(action[key])
-                if not math.isfinite(raw):
-                    logger.warning("%s 收到非有限值（%s=%r），该路沿用上次命令", self, key, raw)
-                    raw = self._last_cmd_rad[i]
-            else:
-                raw = self._last_cmd_rad[i]
+            raw = float(action[key]) if key in action else None
+            if raw is None or not math.isfinite(raw):
+                if not self._has_cmd:
+                    raise ValueError(f"First action requires a finite value for {key}")
                 if not self._warned_missing_key:
-                    logger.warning(
-                        "%s 的 action 里没有 %s —— 该通道沿用上次命令值（不动）。"
-                        "若主从键名不一致，请检查两侧 joint_names 配置。",
-                        self,
-                        key,
-                    )
+                    logger.warning("%s missing/non-finite %s: reuse last target in follower frame", self, key)
                     self._warned_missing_key = True
-
-            # ② 主 → 从
-            val = mapping.get(name).apply(raw)
+                # _last_cmd_rad is ALREADY in follower/target coordinates.
+                val = self._last_cmd_rad[i]
+            else:
+                val = mapping.get(name).apply(raw)
 
             # ③ 软限位
             val, clamped = self.limits.clamp(name, val)
@@ -916,6 +912,7 @@ class ArmH723Follower(Robot):
 
         self._last_cmd_rad = targets_rad
         self._last_cmd_gripper = gripper_cmd
+        self._has_cmd = True
 
         sent: RobotAction = {pos_key(n): float(v) for n, v in zip(self.wire_joints, targets_rad, strict=True)}
         if self.has_gripper:
