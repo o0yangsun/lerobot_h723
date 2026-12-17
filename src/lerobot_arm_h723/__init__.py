@@ -47,6 +47,7 @@ from .joints import DEFAULT_FOLLOWER_NAMES, DEFAULT_LEADER_NAMES, GRIPPER_NAME, 
 _LEROBOT_MISSING: Exception | None = None
 
 try:
+    import lerobot  # Check optional framework before importing device dependencies.
     from .arm_h723_follower import ArmH723Follower, ArmH723FollowerConfig
     from .arm_h723_leader import ArmH723Leader, ArmH723LeaderConfig
 except ModuleNotFoundError as e:  # pragma: no cover
