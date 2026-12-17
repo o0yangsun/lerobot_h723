@@ -124,7 +124,7 @@ FOLLOWER_ANGLES = [0.05, -0.10, 0.15, 0.20, 0.25, 0.30]
 
 
 def leader_frame(angles=LEADER_ANGLES, locked=1) -> bytes:
-    payload = struct.pack("<6i", *[int(round(a * 10000)) for a in angles]) + bytes([locked])
+    payload = struct.pack("<"+"i"*len(angles), *[int(round(a * 10000)) for a in angles]) + bytes([locked])
     return F.build_frame(F.ID_LEADER_UP, payload)
 
 
