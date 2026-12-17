@@ -384,6 +384,8 @@ def decode_leader_uplink(data: bytes) -> LeaderUplink:
         [4k]         1 字节          = 使能状态
         ⇒ k = (dlen - 1) // 4
     """
+    if len(data) not in (25, 29):
+        raise ValueError(f"Invalid leader feedback payload length: {len(data)}")
     nj = (len(data) - 1) // 4
     raw = _unpack_i32s(data, 0, nj)
     return LeaderUplink(joint_rad=[_wire_to_rad(v) for v in raw], locked=data[-1])
@@ -391,6 +393,8 @@ def decode_leader_uplink(data: bytes) -> LeaderUplink:
 
 def encode_leader_target(joint_rad: list[float], flag: int = 1) -> bytes:
     """0x61 PC → 主臂：k 个目标角(rad×10000) + 1 字节生效标志。"""
+    if len(joint_rad) not in (6, 7):
+        raise ValueError("Leader target requires six legacy or seven current channels")
     return _pack_i32s([_rad_to_wire(v) for v in joint_rad]) + bytes([flag & 0xFF])
 
 
@@ -507,9 +511,11 @@ def encode_follower_target(
                               ⇒ 车端 τ = cmd/100 × DM7_TAU_MAX（`DMmotor_task.c`）
     负值按二补码写入（`-50 → 0xCE`），车端用 `(int8_t)Rx_data[28]` 读回。
     """
+    if len(joint_rad) != FOLLOWER_WIRE_JOINTS:
+        raise ValueError("Follower target requires exactly six joint angles")
     g = int(gripper)
-    if not (-128 <= g <= 127):
-        raise ValueError(f"夹爪字节越界：{g}（必须是 int8 范围 −128..127；负值按二补码写入）")
+    if g != gripper or not (-100 <= g <= 100):
+        raise ValueError(f"Invalid normalized gripper command: {gripper}; expected integer -100..100")
     return (
         _pack_i32s([_rad_to_wire(v) for v in joint_rad])
         + bytes([g & 0xFF, control_state & 0xFF, process_state & 0xFF])
