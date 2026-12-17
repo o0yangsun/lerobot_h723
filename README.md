@@ -1,3 +1,5 @@
+[![Hardware-free checks](https://github.com/o0yangsun/lerobot_h723/actions/workflows/ci.yml/badge.svg?branch=docs%2Fopen-source-readiness)](https://github.com/o0yangsun/lerobot_h723/actions/workflows/ci.yml)
+
 [English overview](README.en.md) | [Apache-2.0](LICENSE) | [Contributing](CONTRIBUTING.md)
 
 # lerobot_arm_h723
