@@ -118,6 +118,26 @@ except ValueError:
 else:
     raise AssertionError("clock rollback accepted")
 
+# Preserve actual full vehicle wire frames, including signed gripper and
+# control/process fields. The gate itself consumes opaque validated bytes.
+from _fake_lerobot import stage_fake_lerobot
+stage_fake_lerobot()
+from lerobot_arm_h723 import frame as F
+wire=F.build_frame(F.ID_FOLLOWER_TARGET,F.encode_follower_target(
+    [0.1,-0.2,0.3,-0.4,0.5,-0.6],gripper=-40,control_state=1,process_state=0))
+replacement=F.build_frame(F.ID_FOLLOWER_TARGET,F.encode_follower_target(
+    [0.2,-0.3,0.4,-0.5,0.6,-0.7],gripper=40,control_state=1,process_state=1))
+g=setup()
+check(len(wire)==33 and cmd(g,1,payload=wire),"complete actual frame accepted")
+check(g.fault(2,1,"loss") and g.held==wire,"all wire fields held")
+check(g.begin_recovery(3,2),"wire recovery")
+check(sample(g,3,"leader") and sample(g,3,"follower"),"wire fresh feedback")
+check(grant(g,4),"wire grant")
+check(not cmd(g,4,epoch=1,payload=replacement) and g.held==wire,"old session wire rejected")
+check(not cmd(g,4,payload=replacement,validated=False) and g.held==wire,"invalid wire candidate rejected")
+check(cmd(g,4,payload=replacement) and g.held==replacement,"authorized new frame replaces held")
+check(F.FrameParser().feed(g.held)==F.FrameParser().feed(replacement),"held wire unchanged")
+
 # Reproducible adversarial event traces. This is an invariant test of the
 # model, not proof of all state transitions or an actual transport.
 rng=random.Random(723)
