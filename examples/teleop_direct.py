@@ -321,6 +321,13 @@ def main() -> int:
                     help="启动时若主臂仍锁死则拒绝运行（C 段建议加：强制先按一次 PA15 失能）")
     args = ap.parse_args()
 
+    # Review branch: retain read-only preview, block unreviewed live path.
+    if args.live:
+        print("REVIEW_BLOCKED: independent live path needs freshness and recovery review; use offline selftests.", file=sys.stderr)
+        return 2
+    # Do not open a debugger or drive leader alignment during preview.
+    args.align_leader = "off"
+
     # ★ 必须在任何定周期循环之前：把 Windows 系统计时器粒度压到 1 ms，
     #   否则 time.sleep 被量化到 15.6 ms，60 Hz 会掉成 ~30 Hz（见上面 sleep_until 的说明）。
     boosted = timer_boost()
