@@ -603,19 +603,21 @@ def main() -> int:
     check("get_action 数值与喂进的 0x60 一致", ok, f"{[round(act_l[f'joint_{i}.pos'], 4) for i in range(1, 7)]}")
     check("读到 locked=1", teleop.last_locked == 1, str(teleop.last_locked))
 
-    teleop.send_feedback({f"joint_{i}.pos": 0.7 for i in range(1, 7)})
+    teleop.send_feedback({f"joint_{i}.pos": (-0.7 if i == 2 else 0.7) for i in range(1, 7)})
     dt = decode_written(teleop.link._ser, F.ID_LEADER_TARGET)  # type: ignore[union-attr]
     check("send_feedback 发出 0x61", len(dt) >= 1, f"{len(dt)} 帧")
     check("0x61 数据段 29 字节（7×4 + 1）", len(dt[-1]) == 29, str(len(dt[-1])))
     gt = [struct.unpack("<i", dt[-1][i * 4 : i * 4 + 4])[0] / 10000 for i in range(6)]
-    check("0x61 目标值 == 传进去的 0.7", all(abs(v - 0.7) < 1e-4 for v in gt), f"{[round(v, 4) for v in gt]}")
+    check("0x61 目标值 == 传进去的 0.7", all(abs(v - (-0.7 if i == 1 else 0.7)) < 1e-4 for i,v in enumerate(gt)), f"{[round(v, 4) for v in gt]}")
     check("0x61 末字节是生效标志 1", dt[-1][28] == 1, str(dt[-1][28]))
 
-    # 缺键应沿用上次值，不清零
-    teleop.send_feedback({"joint_1.pos": -0.5})
-    dt = decode_written(teleop.link._ser, F.ID_LEADER_TARGET)  # type: ignore[union-attr]
-    gt = [struct.unpack("<i", dt[-1][i * 4 : i * 4 + 4])[0] / 10000 for i in range(6)]
-    check("缺键沿用上次目标（joint_2 仍为 0.7，不是 0）", abs(gt[1] - 0.7) < 1e-4, f"{[round(v, 4) for v in gt]}")
+    before = len(teleop.link._ser.written)
+    try:
+        teleop.send_feedback({"joint_1.pos": -0.5})
+    except ValueError:
+        check("reverse partial feedback rejected without TX",len(teleop.link._ser.written)==before)
+    else:
+        check("reverse partial feedback rejected without TX",False)
 
     # enable / hold 帧
     before = len(teleop.link._ser.written)  # type: ignore[union-attr]
