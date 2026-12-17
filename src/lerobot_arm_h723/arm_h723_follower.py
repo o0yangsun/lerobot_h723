@@ -961,6 +961,12 @@ class ArmH723Follower(Robot):
         policy = self.config.home_gripper
         if policy == "free":
             return None
+        if self.config.gripper_control == "binary":
+            if policy == "open":
+                return 0.0
+            if policy == "close":
+                return 1.0
+            return 1.0 if self._last_cmd_gripper < 0 else 0.0
         if policy == "open":
             return 1.0
         if policy == "close":
