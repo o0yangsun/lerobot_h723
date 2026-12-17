@@ -42,3 +42,12 @@ The following are not covered by the current hardware-free CI and are not author
 | examples/teleop_direct.py | Contains an independent motion transmission path (627-629, 690-693) requiring separate review; not equivalent to the reviewed device-class safety changes. |
 
 Line references are to the inspected review versions. Do not silently substitute new gripper effort or return poses: the correct live-test cleanup requires explicit operator approval and physical safety validation. No script was run with hardware.
+
+
+## Legacy-tool review follow-up
+
+At Python commit ede3d54cf93afe36b9506d9aee441d851a950bae, the four legacy follower HIL/debugger scripts refuse execution after argument parsing (including --yes, --octo, --force), before device access. teleop_direct.py refuses --live and disables leader alignment in the remaining read-only preview. This is a deliberate temporary restriction on the review branch, not a validated replacement for hardware tests.
+
+The preview had a degree/radian mismatch and outdated J5 bounds; its clamp now uses the vehicle firmware target-frame radian limits with the existing two-degree preview margin. This does not modify firmware motor parameters or authorize live commands. The subsequent relative clamp, stale feedback, first-command and rearm behavior still need review before any live mode is restored.
+
+Actual offline test: examples/selftest_legacy_tool_guards.py exercises 5 signed-effort wire fixtures, invalid frame rejection, 12 guarded CLI invocations and all six preview joint-limit helpers, including nonfinite rejection. [CI evidence](https://github.com/o0yangsun/lerobot_h723/actions/runs/50171004815). Tests do not verify real USB or actual motor behavior.
