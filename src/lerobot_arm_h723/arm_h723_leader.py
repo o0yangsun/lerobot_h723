@@ -315,6 +315,10 @@ class ArmH723Leader(Teleoperator):
         if self.is_connected:
             raise DeviceAlreadyConnectedError(f"{self} 已连接")
 
+        # Do not use a previous session's measurement as the first new sample.
+        self.last_frame_mono = 0.0
+        self.last_locked = -1
+        self._stale_since = None
         self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
         self.configure()
 
