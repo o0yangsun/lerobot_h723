@@ -17,6 +17,7 @@ python -m venv .venv
 python -m pip install -e . draccus build twine
 python examples/selftest_current_wire.py
 python examples/selftest_shared_wire.py
+python examples/selftest_legacy_tool_guards.py
 python examples/selftest_protocol.py
 python examples/selftest_middleware.py
 python examples/selftest_safety_guards.py
@@ -74,3 +75,5 @@ Do not run legacy HIL or live examples solely because software CI is green. Exis
 在完成独立急停、机械支撑、空载隔离、控制权限和测试方案审核之前，不执行运动脚本、调试器写入或烧录。断流保持最后有效命令（可能继续运动至目标），并非急停。恢复授权及目标衔接仍待确认。只读串口检查也须在正确硬件和安全隔离下进行。记录固件 SHA、环境、姿态和证据级别；真机数据不可由模拟结果替代。
 
 See [safety](safety.md), [release checklist](release-checklist.md) and [firmware license audit](firmware-third-party-audit.md).
+
+On this review branch the four legacy follower HIL/debugger entry points are temporarily blocked, and teleop_direct.py --live is blocked; only its serial read-only preview remains available with leader alignment disabled. See release-checklist.md. / 四个旧真机工具和直接遥操作 live 入口暂时锁定，待审核恢复。
