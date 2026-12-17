@@ -1,4 +1,4 @@
-# Three-repository regression baseline
+# Three-repository regression and cross-build evidence
 
 Source blobs inspected:
 - UserController/vla User/Module/Usb_Pc/usb_pc_link.h: 8f233a29f7dc4c82205c284dc153437ddde4a48a
@@ -11,7 +11,7 @@ Independent watchdog review: https://github.com/o0yangsun/Engineering_Robot_H723
 Host CI: https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50153580206
 Python regression baseline: https://github.com/o0yangsun/lerobot_h723/actions/runs/50151122309
 
-Integration gates: actual parser validation, receive-event provenance, transport epoch and cache invalidation, serialized ownership, target freshness and rearm semantics. No motor integration until load-support and gripper timeout policy are approved and validated. No firmware build, flash, or hardware tests performed.
+Integration gates: actual parser validation, receive-event provenance, transport epoch and cache invalidation, serialized ownership, target freshness and rearm semantics. Historical baseline only: subsequent host and complete cross-build results are recorded below. No flash or hardware tests performed.
 
 
 ## Host regression compatibility snapshot
@@ -20,10 +20,11 @@ These are exact review commits, not a released or flashed firmware combination.
 
 | Component | Review branch | Tested or candidate revision | Evidence |
 | --- | --- | --- | --- |
-| Vehicle | review/pc-command-watchdog | d667ab1baa258fb5baa732f636fcd10388b3fc75 | [host CI](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50157807658) |
-| Leader | review/wire-regression | 40e7dd26009b71fc4cf636ad840e9091eb539e9c | [host CI](https://github.com/o0yangsun/UserController/actions/runs/50157830544) |
-| Python | review/latest-protocol | 87687b84a68b2398b0b1d08139bd98ab910f2fad | [CI including actual LeRobot 0.7.1 CLI help](https://github.com/o0yangsun/lerobot_h723/actions/runs/50157315831) |
-| Python offline pair preflight | review/latest-protocol | b4b3d49ea4fd50ba2831bc129e92d8a8db753623 | [CI record](https://github.com/o0yangsun/lerobot_h723/actions/runs/50158198413); inspect job results before claiming pass |
+| Vehicle | review/pc-command-watchdog | 905cce375cb0b18a2c48882bb5029f4960881780 | [host CI](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50166089248), [cross-build](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50166089318) |
+| Leader | review/wire-regression | 52c95d6d4c8adb4059b1b52f869b83c35c094ea0 | [host CI](https://github.com/o0yangsun/UserController/actions/runs/50165750325), [cross-build](https://github.com/o0yangsun/UserController/actions/runs/50165750419) |
+| Python | review/latest-protocol | 162e8b9b0d31282d907bd50b0e11211b4b218e43 | [selftests, package and actual upstream CLI/preflight CI](https://github.com/o0yangsun/lerobot_h723/actions/runs/50166030653) |
+
+Both firmware CMake projects have now compiled and linked on Linux using ARM GCC in Debug configuration. The vehicle linked CtrBoard-H7_ALL.elf (FLASH 231772 bytes, 22.10%; RAM_D1 251320 bytes, 76.70%). The leader linked STM32H7232_UserController.elf (FLASH 57976 bytes, 5.53%; RAM_D1 95792 bytes, 29.23%). These are linker-reported region usage, not runtime stack or heap high-water measurements. The review-only watchdog and stream models are not integrated into the production control tasks. Build evidence is not hardware validation.
 
 The shared wire fixture has Git blob SHA 7966e514e44efa90afebe52e2fe022592636b31f in all three repositories. Actual embedded parser functions are extracted and compiled on a Linux host with hardware stubs, strict warnings and UBSan. They are not full STM32 builds.
 
@@ -39,13 +40,13 @@ Current vehicle target-frame limits in rad (DMmotor_task.h): J1 [-2.4,2.4], J2 [
 
 Use examples/preflight_pair.py with the same teleoperate config options to validate the pair without connecting devices. It uses the upstream configuration parser; it is not automatically invoked by unmodified lerobot-teleoperate or lerobot-record. Matching modes and binary threshold must be explicit. The earlier explicit import smoke test is separate from CLI discovery and preflight.
 
-Python now rejects a missing explicit affine file and incomplete first joint action, reuses subsequent cached targets in follower coordinates without double mapping, and invalidates observation/command validity on new connections. Existing disconnect gripper policy, stale-feedback policy during an established session, and physical limits were not redefined.
+Python now rejects a missing explicit affine file and incomplete first joint action, reuses subsequent cached targets in follower coordinates without double mapping, and invalidates observation/command validity on new connections. Graceful follower disconnect now preserves the last sent signed gripper command and synthesizes a position hold only with a fresh decoded observation and a command sent in the same session. Established-session stale-feedback behavior and physical limits remain unchanged.
 
 Before motor integration:
-- Decide and validate timeout behavior for load-bearing joints and gripper; never assume torque zero or indefinite holding is safe.
+- Owner confirmed the vehicle keeps the last accepted complete command during link loss, including gripper effort. Validate that behavior with representative payloads; it is not an emergency stop. Recovery authorization and target-transition policy remain unapproved.
 - Establish receive-event ownership, arrival timestamps, ISR/task synchronization, overflow and epoch handling; validate all vehicle IDs, not just arm frames.
 - Define explicit rearm/authority policy and prevent pre-timeout targets from becoming live after reconnect.
-- Verify actual firmware builds, hardware USB split/coalesced behavior, FreeRTOS scheduling, emergency stop, payload behavior, calibrated CAD axes and collisions.
+- Complete Debug cross-builds passed at the pinned revisions above. Verify actual hardware USB split/coalesced behavior, FreeRTOS scheduling and runtime memory use, emergency stop, payload behavior, calibrated CAD axes and collisions.
 - Pin the operator's installed LeRobot version/commit and test record/teleoperate integration with hardware only under supervised conditions.
 
 No merge, flash or production deployment has been performed.
