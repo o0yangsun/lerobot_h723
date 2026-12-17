@@ -227,7 +227,7 @@ else:
 ld2.disconnect()
 
 FEEDERS["FAKE_FOLLOWER_ONCE"] = one_shot(follower_frame())
-fb2 = ArmH723Follower(ArmH723FollowerConfig(port="FAKE_FOLLOWER_ONCE", connect_timeout_s=1.0))
+fb2 = ArmH723Follower(ArmH723FollowerConfig(port="FAKE_FOLLOWER_ONCE", connect_timeout_s=1.0, hold_last_on_stale=True))
 fb2.connect()
 time.sleep(0.02)
 o1 = fb2.get_observation()
@@ -256,11 +256,16 @@ else:
 
 ldB4.disconnect()
 
-# ---- B3 有观测时正常下发 ----
-ser_f = fb2.link._ser  # type: ignore[union-attr]
-fb2.send_action({f"joint_{i}.pos": 0.11 for i in range(1, 7)})
-check("B3 从臂：有观测时正常下发 0x21", F.ID_FOLLOWER_TARGET in ids_written(ser_f),
-      "写出帧 ID=%s" % [hex(i) for i in sorted(set(ids_written(ser_f)))])
+# ---- B3 cached observation is diagnostic only ----
+ser_f = fb2.link._ser
+before = len(frames_written(ser_f))
+try:
+    fb2.send_action({f"joint_{i}.pos": 0.11 for i in range(1, 7)})
+except DeviceNotConnectedError:
+    check("B3 cached follower observation cannot authorize 0x21", len(frames_written(ser_f)) == before)
+else:
+    check("B3 cached follower observation cannot authorize 0x21", False)
+
 fb2.disconnect()
 
 # ==========================================================================================
