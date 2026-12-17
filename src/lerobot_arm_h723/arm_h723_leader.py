@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import math
+from numbers import Real
 import os
 import time
 from dataclasses import dataclass
@@ -1063,59 +1064,74 @@ class ArmH723Leader(Teleoperator):
               and res["worst_deg"] <= float(self.config.home_tol_deg) + 1e-6)
         return _finish("ok" if ok else "not_converged", ok)
 
+    def _reverse_pose(self):
+        """Require a fresh current-format measurement, not cached actions."""
+        if not self.is_connected or self.link is None:
+            raise DeviceNotConnectedError(f"{self} not connected")
+        if self._stale_since is not None:
+            raise DeviceNotConnectedError("Leader motion latched; supervised restart required")
+        got = self.link.latest(ID_LEADER_UP)
+        now = time.perf_counter()
+        age = now - got[0] if got is not None else float("inf")
+        if (not math.isfinite(age) or age < 0
+                or not math.isfinite(self.config.max_stale_s)
+                or self.config.max_stale_s <= 0 or age > self.config.max_stale_s):
+            self._stale_since = now
+            raise DeviceNotConnectedError("Missing/stale leader feedback; motion latched")
+        try:
+            up = decode_leader_uplink(got[1])
+        except ValueError as e:
+            self._stale_since = now
+            raise DeviceNotConnectedError("Invalid leader feedback; motion latched") from e
+        if len(up.joint_rad) != 7 or up.locked not in (0, LEADER_LOCKED):
+            self._stale_since = now
+            raise DeviceNotConnectedError("Current seven-channel leader feedback required; motion latched")
+        if up.locked != LEADER_LOCKED:
+            raise DeviceNotConnectedError("Leader not confirmed locked by current feedback")
+        return up
+
     def send_feedback(self, feedback: dict[str, Any]) -> None:
-        """0x61：把目标角写给主臂。
+        """Send a complete six-axis target with the current raw sensor tail.
 
-        语义是"设置目标"，不是"执行一次动作"：
-          · 发一次 → 板子记住并持续伺服（但超过 200 ms 不再续写，且速度由板子决定）
-          · 连续发 → 每帧更新目标，形成平滑轨迹（lerobot 的插值就是这么用的）
-          · 想停 → 调 `hold()`
-
-        缺键的处理：feedback 里没有的关节**沿用上次目标**，不会被清零。
-        （今天主臂只有 6 路，从臂有 7 路，所以 `gripper` 的键在这里天然缺失。）
+        Review gate: this method does not implicitly enable torque, even
+        when auto_enable is set. Explicit authority and observed locking
+        are separate prerequisites; reconnect is not physical authorization.
+        No partial or cached targets are used.
         """
-        if not self.is_connected:
-            raise DeviceNotConnectedError(f"{self} 未连接")
-        assert self.link is not None
-
-        if self.config.auto_enable and not self._torque_enabled:
-            self.enable_torque()
-
-        targets = []
-        for name in self.joint_names:
-            key = pos_key(name)
-            if name == GRIPPER_NAME:
-                # ★ 夹爪通道填【主臂当前实测角】，而不是 action 空间里的 0/1。
-                #
-                #   为什么不能用 `_last_action[key]`：那里存的是 **0/1 两态**，
-                #   而 0x61 的第 7 路被固件当成**目标角（弧度）**。
-                #   直接写过去 ⇒ 会把主臂夹爪舵机驱动到 0 或 1 rad（最大 57.3°）。
-                #   —— 这正是 `sim_end_to_end.py` 环节 9 抓出来的：
-                #      模拟里第 7 路出现了 `10000`(=1.0 rad)，而当时主臂夹爪实际在 0.80 rad。
-                #
-                #   填"当前实测角"等价于「目标 = 当前位置」⇒ 舵机不产生净运动，
-                #   与固件 0x63 HOLD 对单路的做法（`goal = 当前角`）是同一个思路。
-                #   影响范围：只有 HIL / DAgger 这类"反向驱动主臂"的用法会走到这里；
-                #   `lerobot-teleoperate` 对 SO 系臂本来就不调用 send_feedback。
-                targets.append(self._last_gripper_rad)
-                continue
-            targets.append(float(feedback[key]) if key in feedback else self._last_action.get(key, 0.0))
-
-        if self.last_locked == 0 and not self._torque_enabled and not self._warned_not_locked:
-            # 固件在未锁定时会直接拒绝 0x61（usb_pc_write_stale_cnt 增长），
-            # 表现为"命令发出去但臂不动"。这里提前提醒一次，省掉一轮排查。
-            logger.warning(
-                "%s 当前是【自由态】，固件会拒绝 0x61 驱动命令。"
-                "要驱动它请：按板上按键锁定 / 调 enable_torque() / 设 --teleop.auto_enable=true",
-                self,
-            )
-            self._warned_not_locked = True
-
-        self.link.send(build_frame(ID_LEADER_TARGET, encode_leader_target(targets, self.config.target_flag)))
-        for name, val in zip(self.joint_names, targets, strict=True):
+        self._reverse_pose()
+        required = {pos_key(n) for n in JOINT_NAMES_6}
+        allowed = required | ({pos_key(GRIPPER_NAME)} if self._gripper_idx is not None else set())
+        if not required <= set(feedback) <= allowed:
+            raise ValueError("Reverse feedback requires all six joint targets and no unknown keys")
+        values = {}
+        for k,v in feedback.items():
+            if isinstance(v,bool) or not isinstance(v,Real):
+                raise ValueError(f"{k}: expected real scalar")
+            try:
+                v = float(v)
+            except (ValueError,OverflowError) as e:
+                raise ValueError(f"{k}: invalid scalar") from e
+            if not math.isfinite(v):
+                raise ValueError(f"{k}: non-finite value")
+            values[k] = v
+        if pos_key(GRIPPER_NAME) in values:
+            grip = values[pos_key(GRIPPER_NAME)]
+            low = -1.0 if self.config.gripper_control == "torque" else 0.0
+            if not low <= grip <= 1.0:
+                raise ValueError("Invalid normalized gripper feedback")
+        targets = [values[pos_key(n)] for n in JOINT_NAMES_6]
+        for n,v,(lo,hi) in zip(JOINT_NAMES_6,targets,LEADER_LIMIT_DEG,strict=True):
+            if not math.radians(lo) <= v <= math.radians(hi):
+                raise ValueError(f"{n}: target outside configured firmware reference bounds")
+        if type(self.config.target_flag) is not int or self.config.target_flag != 1:
+            raise ValueError("Reverse motion requires explicit target_flag=1")
+        # Re-read immediately before transmission. J7 is sensor-only; the
+        # current firmware still requires its raw radian field in the frame.
+        up = self._reverse_pose()
+        payload = encode_leader_target(targets + [float(up.joint_rad[6])], 1)
+        self.link.send(build_frame(ID_LEADER_TARGET,payload))
+        for name,val in zip(JOINT_NAMES_6,targets,strict=True):
             self._last_action[pos_key(name)] = val
-        # 我们希望它"记住目标"，所以同步刷新 last_locked 之外的时间戳不必要；
-        # 但 _last_action 已被更新，所以即使链路抖动，get_action 也会返回目标值而不是旧测量值。
 
     # ------------------------------------------------------------------ 诊断
     def stats(self) -> dict:
