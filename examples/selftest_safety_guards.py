@@ -176,7 +176,7 @@ print("=" * 100)
 
 # ---- A1 主臂 get_action：一帧都没有 ----
 FEEDERS["FAKE_LEADER_EMPTY"] = lambda: b""
-ld = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_EMPTY", connect_timeout_s=0.3))
+ld = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_EMPTY", connect_timeout_s=0.3))
 ld.connect()
 try:
     got = ld.get_action()
@@ -212,7 +212,7 @@ print("  修复 1（后半）：主臂过期拒绝动作，从臂观测缓存仅
 print("=" * 100)
 
 FEEDERS["FAKE_LEADER_ONCE"] = one_shot(leader_frame())
-ld2 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_ONCE", connect_timeout_s=1.0))
+ld2 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_ONCE", connect_timeout_s=1.0))
 ld2.connect()
 time.sleep(0.02)         # 帧刚到时读一次（age < max_stale_s）⇒ 成功解码
 a1 = ld2.get_action()
@@ -241,7 +241,7 @@ check("B2 从臂：过期后沿用上次真实观测（不报错）", same,
 #   背景：`send_feedback` 会把 _last_action 覆盖成目标值；若 stale 回退读的是 _last_action，
 #   就会把"我们想让它去的位置"当成"它现在在哪"报出去（观测/数据集都会错）。
 FEEDERS["FAKE_LEADER_B4"] = one_shot(leader_frame())          # 测量值 = LEADER_ANGLES
-ldB4 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_B4", connect_timeout_s=1.0))
+ldB4 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_B4", connect_timeout_s=1.0))
 ldB4.connect()
 time.sleep(0.02)
 m1 = ldB4.get_action()                                        # 成功解码一次 → _last_measured
@@ -281,7 +281,7 @@ print("  `hold_last_on_stale` 分支，返回 _last_action / _last_obs 的初值
 print("  会让健康的从臂奔向零位。现已改成判「是否成功解码过」，本项防止它回来。")
 
 FEEDERS["FAKE_LEADER_STALE"] = one_shot(leader_frame())
-ld3 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_STALE", connect_timeout_s=1.0))
+ld3 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_STALE", connect_timeout_s=1.0))
 ld3.connect()
 time.sleep(0.5)          # 帧已在 0.15s 到达；再等 0.5s 使它过期，且从未调用过 get_action
 try:
@@ -327,7 +327,7 @@ print("=" * 100)
 
 # ---- D1 未使能过（例如人手按 PA15 锁定的）⇒ 只发 HOLD，不发 0x62 ----
 FEEDERS["FAKE_LEADER_D1"] = one_shot(leader_frame(locked=0))
-ld4 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_D1", connect_timeout_s=1.0))
+ld4 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D1", connect_timeout_s=1.0))
 ld4.connect()
 time.sleep(0.2)
 ser4 = ld4.link._ser  # type: ignore[union-attr]
@@ -340,7 +340,7 @@ check("D2 未使能过：不去动「按键锁定」的状态（不发 0x62）",
 
 # ---- D3 本程序使能过 ⇒ 发 HOLD + 撤销扭矩 ----
 FEEDERS["FAKE_LEADER_D3"] = one_shot(leader_frame(locked=0))
-ld5 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_D3", connect_timeout_s=1.0))
+ld5 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D3", connect_timeout_s=1.0))
 ld5.connect()
 time.sleep(0.2)
 ld5.enable_torque()
@@ -358,7 +358,7 @@ check("D4 默认（release=False）：使能后 disconnect 只发 HOLD、不去�
 
 # ---- D4b 显式把 release 打开 ⇒ 才撤销扭矩 ----
 FEEDERS["FAKE_LEADER_D4B"] = one_shot(leader_frame(locked=0))
-ld5b = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_D4B", connect_timeout_s=1.0,
+ld5b = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D4B", connect_timeout_s=1.0,
                                          release_torque_on_disconnect=True))
 ld5b.connect()
 time.sleep(0.2)
