@@ -20,6 +20,7 @@ jobs:
       - run: python examples/selftest_upstream_loss.py
       - run: python examples/selftest_follower_loss.py
       - run: python examples/selftest_action_validation.py
+      - run: python examples/selftest_reverse_feedback.py
       - run: python examples/selftest_protocol.py
       - run: python examples/selftest_middleware.py
       - run: python examples/selftest_safety_guards.py
