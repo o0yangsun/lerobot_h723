@@ -240,12 +240,12 @@ check("B2 从臂：过期后沿用上次真实观测（不报错）", same,
 # ---- B4 ★ stale 回退必须给【测量值】，不能给 send_feedback 写进 _last_action 的【目标值】 ----
 #   背景：`send_feedback` 会把 _last_action 覆盖成目标值；若 stale 回退读的是 _last_action，
 #   就会把"我们想让它去的位置"当成"它现在在哪"报出去（观测/数据集都会错）。
-FEEDERS["FAKE_LEADER_B4"] = one_shot(leader_frame())          # 测量值 = LEADER_ANGLES
+FEEDERS["FAKE_LEADER_B4"] = one_shot(leader_frame(angles=[*LEADER_ANGLES[:6],0.8]))          # current seven-channel frame
 ldB4 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_B4", connect_timeout_s=1.0))
 ldB4.connect()
 time.sleep(0.02)
 m1 = ldB4.get_action()                                        # 成功解码一次 → _last_measured
-ldB4.send_feedback({f"joint_{i}.pos": 0.77 for i in range(1, 7)})   # 写一个完全不同的"目标"
+ldB4.send_feedback({f"joint_{i}.pos": (-0.77 if i==2 else 0.77) for i in range(1, 7)})   # 写一个完全不同的"目标"
 time.sleep(0.45)                                              # 超过 max_stale_s
 try:
     ldB4.get_action()
