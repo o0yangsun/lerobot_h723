@@ -18,6 +18,7 @@ jobs:
       - run: python examples/selftest_protocol.py
       - run: python examples/selftest_middleware.py
       - run: python examples/selftest_safety_guards.py
+      - run: python examples/selftest_pair_safety.py
       - run: python examples/selftest_cli_draccus.py
   package:
     runs-on: ubuntu-latest
