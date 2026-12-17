@@ -48,5 +48,41 @@ frames=[x for blob in l.written for x in F.FrameParser().feed(blob)]
 expected=tuple(round(v*10000) for v in good.values())+(8000,)
 if len(frames)!=1 or frames[0][0]!=F.ID_LEADER_TARGET or len(frames[0][1])!=29 or struct.unpack("<7i",frames[0][1][:28])!=expected:
     errors.append("current 7-channel target/raw sensor tail mismatch")
+# Positive seven-config path: normalized gripper feedback must never
+# substitute for the latest raw sensor measurement in the wire tail.
+d=ArmH723Leader(ArmH723LeaderConfig(port="NONE",gripper_threshold_rad=0.2))
+l=Link(); d.link=l
+d.send_feedback({**good,"gripper.pos":1.0})
+l.p=struct.pack("<7i",1000,-2000,3000,4000,5000,6000,-4500)+b"\x01"
+l.ts=time.perf_counter()
+d.send_feedback({**good,"gripper.pos":0.0})
+f=[F.FrameParser().feed(blob)[0] for blob in l.written]
+assert [struct.unpack("<i",x[1][24:28])[0] for x in f]==[8000,-4500]
+assert all(x[0]==F.ID_LEADER_TARGET and len(x[1])==29 and x[1][-1]==1 for x in f)
+for v in (float("nan"),float("inf"),-1,2,True):
+    reject("bad gripper feedback "+str(v),d,l,{**good,"gripper.pos":v})
+
+for flag in (0,2,256,True):
+    d,l=make(target_flag=flag)
+    reject("bad target flag "+str(flag),d,l,good)
+
+# Recheck between validation and write.
+for mode in ("expired","unlocked"):
+    d,l=make()
+    original=l.latest
+    count=[0]
+    def changed(nid):
+        count[0]+=1
+        if count[0]==2:
+            if mode=="expired": l.ts-=10
+            else: l.p=l.p[:-1]+b"\x00"
+        return original(nid)
+    l.latest=changed
+    reject("changed before TX "+mode,d,l,good)
+
+# A previously asserted host enable flag cannot replace observed lock state.
+d,l=make(locked=0); d._torque_enabled=True
+reject("host enable flag without observed lock",d,l,good)
+print("positive 29-byte targets and fresh raw sensor tail: PASS")
 print(f"reverse feedback: {rejected} rejected; failures={errors}")
 assert not errors, errors
