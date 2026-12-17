@@ -334,7 +334,7 @@ FOLLOWER_VELS = [0.001, -0.002, 0.003, -0.004, 0.005, -0.006]
 
 
 def leader_frame() -> bytes:
-    data = b"".join(struct.pack("<i", int(round(v * 10000))) for v in LEADER_ANGLES) + bytes([1])
+    data = b"".join(struct.pack("<i", int(round(v * 10000))) for v in [*LEADER_ANGLES, 0.1]) + bytes([1])
     return F.build_frame(F.ID_LEADER_UP, data)
 
 
@@ -592,7 +592,7 @@ def main() -> int:
     check("robot.cameras 里也是两个", set(robotc.cameras) == {"front", "wrist"}, str(list(robotc.cameras)))
 
     # ---------------------------------------------------------------- 主臂
-    teleop = pkg.ArmH723Leader(pkg.ArmH723LeaderConfig(port="FAKE_LEADER", id="tl", joint_names=[f"joint_{i}" for i in range(1,7)]))
+    teleop = pkg.ArmH723Leader(pkg.ArmH723LeaderConfig(port="FAKE_LEADER", id="tl", gripper_threshold_rad=0.2))
     check("主臂默认 7 路（6 关节 + 夹爪）",
           teleop.joint_names == [f"joint_{i}" for i in range(1, 7)] + ["gripper"],
           str(teleop.joint_names))
