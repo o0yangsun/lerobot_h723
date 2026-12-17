@@ -644,6 +644,7 @@ def main() -> int:
     # 断开两侧：主臂应补 0x63 HOLD；从臂应补一帧「目标 = 当前位置（目标帧）」
     _ser_follower = robot.link._ser                     # type: ignore[union-attr]
     teleop.disconnect()
+    robot.get_observation()  # refresh decoded feedback immediately before graceful close
     robot.disconnect()
 
     _ids_le = []
