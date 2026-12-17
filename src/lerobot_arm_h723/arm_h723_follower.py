@@ -610,7 +610,13 @@ class ArmH723Follower(Robot):
         # 且都是 volatile，调试器可在线改 —— PC 侧不做写配置，避免两处参数打架。
         pass
 
-    def disconnect(self) -> None:
+    def disconnect(self, *, hold_position: bool = False) -> None:
+        """Close without replacing the vehicle command by default.
+
+        Upstream calls this in finally on both normal exit and link loss.
+        An explicit, supervised graceful close may request the previous
+        fresh-position hold behavior via hold_position=True.
+        """
         if self.link is None:
             return
         # Graceful close differs from an unexpected communication outage.
@@ -619,7 +625,7 @@ class ArmH723Follower(Robot):
         # 0/1 feedback state into a signed gripper effort command.
         try:
             age = time.perf_counter() - self.last_frame_mono
-            if (self._has_obs and self._has_cmd and self.last_frame_mono > 0
+            if (hold_position and self._has_obs and self._has_cmd and self.last_frame_mono > 0
                     and 0 <= age <= self.config.max_stale_s):
                 self.link.send(
                     build_frame(
@@ -635,7 +641,7 @@ class ArmH723Follower(Robot):
                 time.sleep(0.05)
                 logger.debug("%s disconnect: fresh position hold; preserve last sent gripper command", self)
             else:
-                logger.warning("%s disconnect: no fresh observation or session command; leave firmware cache unchanged", self)
+                logger.warning("%s disconnect: no explicit fresh hold requested/available; leave firmware cache unchanged", self)
         except Exception as e:  # noqa: BLE001
             logger.warning("%s disconnect hold failed: %s", self, e)
         self.link.close()
