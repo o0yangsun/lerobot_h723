@@ -77,5 +77,15 @@ except Exception as e:
     errors.append("home escaped exception: "+type(e).__name__)
 if len(link.written)!=1: errors.append("home did not stop after first target: "+str(len(link.written)))
 robot.disconnect()
+# Dual-arm home has a separate leader transmission path. A deliberately
+# frozen review candidate must not touch either link, even with fresh data.
+from types import SimpleNamespace
+robot,link=pair()
+leader_link=Link()
+leader=SimpleNamespace(link=leader_link,home_nest_deg=[0,-30,30,0,0,0])
+result=robot.home_with_leader(leader,verbose=False,wait_unlock=False)
+if result.get("reason")!="review_dual_home_blocked" or result.get("ok") or link.written or leader_link.written:
+    errors.append("dual-arm home review gate failed")
+robot.disconnect()
 print("follower policy/home feedback loss: "+("PASS" if not errors else "; ".join(errors)))
 assert not errors, errors
