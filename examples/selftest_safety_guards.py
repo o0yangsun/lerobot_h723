@@ -39,6 +39,7 @@ from lerobot_arm_h723.arm_h723_follower import (  # noqa: E402
     ArmH723FollowerConfig,
 )
 from lerobot_arm_h723.arm_h723_leader import ArmH723Leader, ArmH723LeaderConfig  # noqa: E402
+from lerobot.utils.errors import DeviceNotConnectedError
 
 OK, FAIL, RESIDUAL = [], [], []
 
@@ -203,11 +204,11 @@ except Exception as e:  # noqa: BLE001
 fb.disconnect()
 
 # ==========================================================================================
-# 修复 1 的另一半：曾经收到过、只是暂时过期 ⇒ 沿用上次值（不报错）
+# 修复 1 的另一半：主臂过期拒绝动作；从臂观测保留原诊断行为
 # ==========================================================================================
 print()
 print("=" * 100)
-print("  修复 1（后半）：曾经收到过真实帧、之后暂时没有 ⇒ 沿用上次真实值，不中断采集")
+print("  修复 1（后半）：主臂过期拒绝动作，从臂观测缓存仅保留原诊断行为")
 print("=" * 100)
 
 FEEDERS["FAKE_LEADER_ONCE"] = one_shot(leader_frame())
@@ -216,10 +217,13 @@ ld2.connect()
 time.sleep(0.02)         # 帧刚到时读一次（age < max_stale_s）⇒ 成功解码
 a1 = ld2.get_action()
 time.sleep(0.45)         # 超过 max_stale_s(0.2)
-a2 = ld2.get_action()
-same = all(abs(a1[k] - a2[k]) < 1e-9 for k in a1)
-check("B1 主臂：过期后沿用上次真实读数（不报错）", same and abs(a2["joint_1.pos"] - 0.10) < 1e-6,
-      "上次 %s 过期后 %+0.4f" % (round(a1["joint_1.pos"], 4), a2["joint_1.pos"]))
+try:
+    ld2.get_action()
+except DeviceNotConnectedError:
+    check("B1 stale leader refuses action", True)
+else:
+    check("B1 stale leader refuses action", False)
+
 ld2.disconnect()
 
 FEEDERS["FAKE_FOLLOWER_ONCE"] = one_shot(follower_frame())
@@ -243,13 +247,13 @@ time.sleep(0.02)
 m1 = ldB4.get_action()                                        # 成功解码一次 → _last_measured
 ldB4.send_feedback({f"joint_{i}.pos": 0.77 for i in range(1, 7)})   # 写一个完全不同的"目标"
 time.sleep(0.45)                                              # 超过 max_stale_s
-m2 = ldB4.get_action()
-meas_kept = abs(m2["joint_1.pos"] - m1["joint_1.pos"]) < 1e-9
-tgt_leaked = abs(m2["joint_1.pos"] - 0.77) < 1e-9
-check("B4 主臂：stale 回退给的是【测量值】而非 send_feedback 写的目标值",
-      meas_kept and not tgt_leaked,
-      "测量 %+0.4f → 过期后 %+0.4f（目标值 0.77 %s）"
-      % (m1["joint_1.pos"], m2["joint_1.pos"], "泄漏了！" if tgt_leaked else "未泄漏 ✓"))
+try:
+    ldB4.get_action()
+except DeviceNotConnectedError:
+    check("B4 stale leader does not leak measured or commanded action", True)
+else:
+    check("B4 stale leader does not leak measured or commanded action", False)
+
 ldB4.disconnect()
 
 # ---- B3 有观测时正常下发 ----
@@ -372,7 +376,7 @@ for mode, grip_action, expected in (("binary", 1.0, -40), ("torque", -0.6, -60))
     fb5.send_action({**{f"joint_{i}.pos": 0.2 for i in range(1,7)}, "gripper.pos": grip_action})
     ser = fb5.link._ser
     before = len(frames_written(ser))
-    fb5.disconnect()
+    fb5.disconnect(hold_position=True)
     tg = [d for n,d in frames_written(ser)[before:] if n == F.ID_FOLLOWER_TARGET]
     want = [int(round(obs5[f"joint_{i}.pos"]*10000)) for i in range(1,7)]
     check("D5 fresh close preserves signed effort " + mode,
@@ -390,7 +394,7 @@ for case in ("stale", "no_command"):
         fb5.last_frame_mono -= fb5.config.max_stale_s + 1
     ser = fb5.link._ser
     before = len(frames_written(ser))
-    fb5.disconnect()
+    fb5.disconnect(hold_position=True)
     check("D6/D7 no synthesized target on close: " + case,
           len(frames_written(ser))==before, "")
 
