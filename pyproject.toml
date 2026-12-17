@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lerobot-arm-h723"
 version = "0.1.0"
+license = {file = "LICENSE"}
 description = "LeRobot middleware for the H723 custom controller (leader, 6x STS3215) + H723 vehicle board (follower, 7x Damiao)"
 readme = "README.md"
 requires-python = ">=3.12"
