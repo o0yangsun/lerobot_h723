@@ -70,7 +70,8 @@ def main() -> int:
                     help="弧度。给了就**模拟 ArmH723Follower 的相对限幅**"
                          "（每帧目标最多比从臂当前位置超前这么多）；"
                          "不给 = 直接下阶跃终值（测从臂自身能力）。"
-                         "例：--max-rel 0.05 复现遥操作里那个 ~14°/s 的现象。")
+                         "例：--max-rel 0.05 复现遥操作里那个 ~14°/s 的现象。"
+                         "★ 遥操作侧的新默认值是 **0.2**（⇒ ≈31.3 °/s）。")
     ap.add_argument("--timeout", type=float, default=6.0, help="最长观察秒数")
     ap.add_argument("--yes", action="store_true", help="确认发帧（默认只预演）")
     args = ap.parse_args()

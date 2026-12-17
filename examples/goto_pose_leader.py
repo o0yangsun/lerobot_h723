@@ -63,6 +63,9 @@ from lerobot_arm_h723.frame import (  # noqa: E402
     ID_LEADER_HOLD,
     ID_LEADER_TARGET,
     ID_LEADER_UP,
+    LEADER_FW_LIMIT_DEG_PER_FRAME,
+    LEADER_FW_SPEED_DEG_S,
+    LEADER_LIMIT_DEG,
     SerialLink,
     build_frame,
     decode_leader_uplink,
@@ -74,40 +77,44 @@ from lerobot_arm_h723.joints import FOLLOWER_WIRE_JOINTS  # noqa: E402
 
 NJ = FOLLOWER_WIRE_JOINTS  # 6
 
-# 主臂软限位（度）—— 抄自控制器固件 usb_pc_link.c 的 usb_pc_soft_min/max_deg
-# ⚠️ 这是【相对上电/复位基准】的角度，所以上电时机械臂必须停在测量时的同一姿态。
-LEADER_LIMIT_DEG = [
-    (-87.0, 87.0),      # J1  实测 ±90，内缩 3°
-    (-167.0, -3.0),     # J2  实测 -170 ~ 0
-    (3.0, 177.0),       # J3  实测 0 ~ +180
-    (-177.0, 177.0),    # J4
-    (-22.0, 87.0),      # J5  实测 -25 ~ +90
-    (-177.0, 177.0),    # J6
-]
-
-FW_SPEED_DEG_S = 12.0       # usb_pc_write_speed=170 ≈ 12 °/s
-FW_LIMIT_DEG_PER_FRAME = 10.0   # usb_pc_write_limit_deg
+# ★ 2026-10-11：主臂软限位 / 固件驱动参数已**上收到 `frame.py`**（唯一真源）。
+#   以前这里和 `sweep_follow.py` 各抄了一份**完全相同**的表 —— 抄一份就会漂，
+#   本项目已经踩过两次（车端 gripper 参数、PC 侧测试模型）。这里只留短别名。
+# ⚠️ 限位是【相对上电/复位基准】的角度 ⇒ 上电时机械臂必须停在测量时的同一姿态。
+FW_SPEED_DEG_S = LEADER_FW_SPEED_DEG_S          # 12.0，usb_pc_write_speed=170
+FW_LIMIT_DEG_PER_FRAME = LEADER_FW_LIMIT_DEG_PER_FRAME   # 10.0，usb_pc_write_limit_deg
 
 
 def read_pose(link: SerialLink, timeout: float = 2.0):
-    """读主臂姿态（度）。返回 (deg_list, locked) 或 (None, None)。"""
+    """读主臂姿态（度，**全部上报路数**）。返回 (deg_list, locked) 或 (None, None)。
+
+    ⚠️ **故意不截断到 6 路** —— 见 `drive()` 的说明：0x61 的 dlen 必须等于板子路数。
+    """
     deadline = time.perf_counter() + timeout
     while time.perf_counter() < deadline:
         got = link.latest(ID_LEADER_UP)
         if got is not None and (time.perf_counter() - got[0]) < 0.3:
             up = decode_leader_uplink(got[1])
-            return [math.degrees(v) for v in up.joint_rad[:NJ]], up.locked
+            return [math.degrees(v) for v in up.joint_rad], up.locked
         time.sleep(0.02)
     return None, None
 
 
-def drive(link: SerialLink, tgt_deg, secs: float, rate: float = 20.0) -> int:
+def drive(link: SerialLink, tgt_deg, secs: float, rate: float = 20.0, tail_pin=()) -> int:
     """持续下发 0x61 共 secs 秒（必须持续：命令有 200ms 有效期）。
 
     下发频率 20 Hz 远高于"200ms 失效"的门槛（50ms 一帧），
     而实际运动速度由固件的 12°/s 决定 —— 所以这里调频率不会让它更快或更慢。
+
+    ★★★ 2026-10-13 修：`tail_pin` 是主臂**第 7 路及以后**的当前实测值。
+    固件 `usb_pc_link.h:55` 写死 `USB_PC_DOWN_TARGET_LEN = 29`（= 7 路 ×4+1），
+    而 `usb_pc_link.c:312` 对长度不符是**裸 `break`**（不计数、不报错）：
+      · 按 6 路发（dlen=25）⇒ 校验全过、`rx_cnt++`、**然后整帧被静默丢弃**
+        ⇒ 表现为"帧发出去了、主臂一动不动、零报错"。本脚本从 7 路扩容起
+        就一直踩在这个坑里（2026-10-13 实机复现确认）。
+      · 补上钉住的第 7 路 ⇒ 长度对上；因为目标=当前，它**不会产生运动**。
     """
-    payload = encode_leader_target([math.radians(v) for v in tgt_deg], 1)
+    payload = encode_leader_target([math.radians(v) for v in list(tgt_deg) + list(tail_pin)], 1)
     frame = build_frame(ID_LEADER_TARGET, payload)
     period = 1.0 / rate
     n = 0
@@ -187,10 +194,17 @@ def main() -> int:
         return 2
 
     try:
-        cur0, locked0 = read_pose(link, timeout=3.0)
-        if cur0 is None:
+        cur0_all, locked0 = read_pose(link, timeout=3.0)
+        if cur0_all is None:
             print("❌ 3 秒内没有 0x60 上报帧，先跑 probe_leader.py 排查")
             return 1
+        if len(cur0_all) < NJ:
+            print("❌ 主臂只上报 %d 路（< %d 路）⇒ 拒绝执行" % (len(cur0_all), NJ))
+            return 1
+        # ★ 第 7 路及以后钉在当前值：只为凑够固件要的 dlen=29（见 drive() 的说明），不参与运动。
+        cur0, tail_pin = cur0_all[:NJ], cur0_all[NJ:]
+        print("    0x61 载荷 : %d 路（板子上报 %d 路；第 %d 路起钉在当前值）"
+              % (NJ + len(tail_pin), len(cur0_all), NJ + 1))
         print("    主臂口径 : 当前 locked=%d %s"
               % (locked0, "(已锁死)" if locked0 else "(自由态 —— 本脚本会自动发 0x62 使能)"))
 
@@ -248,7 +262,7 @@ def main() -> int:
                                                                 for i in range(NJ)))
 
             for seg in plan_segments(cur0, tgt, args.step):
-                drive(link, seg, args.hold)
+                drive(link, seg, args.hold, tail_pin=tail_pin)
                 if len(segs) > 1:
                     time.sleep(args.settle)
             time.sleep(args.settle)
@@ -282,6 +296,8 @@ def main() -> int:
 
         # ---------------- 结果 ----------------
         end, locked1 = read_pose(link, timeout=1.5)
+        if end is not None:
+            end = end[:NJ]
         print()
         print("=" * 100)
         print("  结果（主臂坐标系，度）")

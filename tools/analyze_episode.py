@@ -21,16 +21,46 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+# 6 个臂关节的显示标签。夹爪等额外列不走这里 —— 见 label_of()
 JOINTS = [f"J{i}" for i in range(1, 7)]
 
+#: 夹爪列名前缀。`action[gripper.*]` 与 `observation.state[gripper.*]` **量纲不同**
+#: （前者是归一化指令，后者是电机实测角度）⇒ 不参与跟丢判定，见 main() 里的 cmp_idx。
+GRIPPER_COL = "gripper"
 
-def load(root: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+
+def label_of(i: int, name: str) -> str:
+    """显示标签：前 6 路叫 J1..J6，其余用列名前缀（如 `gripper`）。"""
+    return f"J{i + 1}" if i < 6 else name.split(".")[0]
+
+
+def feature_names(root: Path, key: str) -> list[str] | None:
+    """从 `meta/info.json` 取该列的 `names`（lerobot 会把关节名列进去）。"""
+    try:
+        info = json.loads((root / "meta" / "info.json").read_text())
+        names = info["features"][key].get("names")
+        return list(names) if names else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def load(root: Path):
+    """读 `(act, obs, ep, ts, names)`。
+
+    ★★ 2026-10-13 修：`act` 与 `obs` 必须**按列名对齐**，不能直接相减。
+    起因：`observation.state` 现在有 8 列（6 关节 + 夹爪位置 + **夹爪力矩**），
+    而 `action` 只有 7 列 ⇒ `act - obs` 直接 `ValueError`（本工具就是这么崩的）。
+    也**不能"按位置切前 7 列"** —— 两侧列序一旦不同就会**静默算错关节**，
+    这正是本工程最怕的那类故障。⇒ 用 `meta/info.json` 的 `names` 对齐，
+    只保留两边同名的列，并把缺席的列显式报出来。
+    """
     files = sorted(root.glob("data/**/*.parquet"))
     if not files:
         print(f"❌ {root} 下没有 data/**/*.parquet")
@@ -40,7 +70,26 @@ def load(root: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     obs = np.stack([np.asarray(x, dtype=float) for x in df["observation.state"]])
     ep = df["episode_index"].to_numpy()
     ts = df["timestamp"].to_numpy(dtype=float)
-    return act, obs, ep, ts
+
+    an = feature_names(root, "action")
+    on = feature_names(root, "observation.state")
+    if an and on:
+        if an == on:
+            return act, obs, ep, ts, an
+        common = [n for n in an if n in on]
+        drop = [n for n in an if n not in on]
+        if drop:
+            print(f"  ⚠️ action 里这些列在 observation.state 中缺席，不参与跟差统计：{drop}")
+        if not common:
+            print("  ❌ action 与 observation.state 没有任何同名列 ⇒ 无法对齐，先查数据集")
+            raise SystemExit(2)
+        return (act[:, [an.index(n) for n in common]],
+                obs[:, [on.index(n) for n in common]], ep, ts, common)
+
+    n = min(act.shape[1], obs.shape[1])
+    print(f"  ⚠️ 读不到 info.json 的 names ⇒ 退回按位置取前 {n} 列（有列序风险，请核对）")
+    return act[:, :n], obs[:, :n], ep, ts, [f"col{i}" for i in range(n)]
+
 
 
 def runs_of(mask: np.ndarray, min_len: int) -> list[tuple[int, int]]:
@@ -91,9 +140,28 @@ def main() -> int:
         root = d
     else:
         root = Path(args.root).expanduser().resolve()
-    act, obs, ep, ts = load(root)
+    act, obs, ep, ts, names = load(root)
+    labels = [label_of(i, n) for i, n in enumerate(names)]
     err = act - obs
     thr = np.deg2rad(args.thr_deg)
+
+    # ★★ 口径过滤（2026-10-13）：夹爪那一列**不能**参与"跟丢"判定。
+    #   源码证据（`arm_h723_leader.get_action()`，:443-447）：
+    #     `gripper_control == "torque"` 时 action[gripper.pos] = `_gripper_to_torque(raw)`
+    #       ⇒ **归一化力矩指令 −1.0..+1.0**
+    #   而 observation.state[gripper.pos] = 从臂夹爪电机的**实测角度(rad)**
+    #       （`_last_obs_gripper_rad`，量程约 −2.39..+0.30）
+    #   ⇒ 两者连量纲都不同，相减得到的那 ~29° 是**口径差**，跟"从臂跟丢了"毫无关系。
+    #   不过滤的后果实测过：它会污染【①】整行，并把【②】的窗口判定带偏
+    #   （5 个窗口里 3 个是它引起的，其中 1 个"持续 30.0s"）。
+    cmp_idx = [j for j, n in enumerate(names) if not n.startswith(GRIPPER_COL)]
+    skipped = [labels[j] for j in range(len(labels)) if j not in cmp_idx]
+    if skipped:
+        print(f"  ⚠️ 口径不同、**不参与**跟丢判定：{', '.join(skipped)}"
+              f"（action 是归一化力矩指令 −1..+1，observation.state 是夹爪电机实测角度 rad）")
+    if not cmp_idx:
+        print("  ❌ 没有任何可比列 ⇒ 无法分析")
+        return 2
 
     print("=" * 92)
     print(f"  跟丢分析：{root.name}   {len(act)} 帧 / {len(set(ep.tolist()))} episode"
@@ -104,18 +172,23 @@ def main() -> int:
     print("\n【① 每路跟随误差 |action − observation.state|（度）】")
     print(f"  {'关节':<6}{'均值':>9}{'中位':>9}{'95%':>9}{'最大':>9}   判读")
     print("  " + "-" * 62)
-    worst_joint, worst_mean = None, -1.0
-    for j, name in enumerate(JOINTS):
+    worst_joint, worst_mean, worst_idx = None, -1.0, cmp_idx[0]
+    for j, name in enumerate(labels):
         a = np.abs(err[:, j]) * 180 / np.pi
+        if j not in cmp_idx:
+            print(f"  {name:<6}{a.mean():>9.2f}{np.median(a):>9.2f}"
+                  f"{np.percentile(a, 95):>9.2f}{a.max():>9.2f}   ⚪ 口径不同（不判定）")
+            continue
         note = "✅ 正常" if a.mean() < 1.0 else ("⚠️ 偏大" if a.mean() < 3 else "❌ 明显跟丢")
         print(f"  {name:<6}{a.mean():>9.2f}{np.median(a):>9.2f}"
               f"{np.percentile(a, 95):>9.2f}{a.max():>9.2f}   {note}")
         if a.mean() > worst_mean:
-            worst_mean, worst_joint = a.mean(), name
+            worst_mean, worst_joint, worst_idx = a.mean(), name, j
 
     # ---------- 2. 找"跟丢窗口" ----------
     print("\n【② 跟丢窗口（任一路超阈值即计入）】")
-    flags = np.abs(err) > thr
+    flags = np.zeros_like(err, dtype=bool)
+    flags[:, cmp_idx] = np.abs(err[:, cmp_idx]) > thr
     mask = flags.any(axis=1)
     # 按 episode 分段找，避免跨 episode 拼接
     windows: list[tuple[int, int]] = []
@@ -136,9 +209,9 @@ def main() -> int:
         print("  " + "-" * 88)
         for k, (s, t) in enumerate(windows, 1):
             dur = (t - s + 1) / args.fps
-            jj = [JOINTS[j] for j in range(6) if flags[s:t + 1, j].any()]
+            jj = [labels[j] for j in range(len(labels)) if flags[s:t + 1, j].any()]
             # 窗口内主臂/从臂各自的最大位移（只统计涉及到的关节）
-            ja = [i for i in range(6) if JOINTS[i] in jj]
+            ja = [j for j in range(len(labels)) if labels[j] in jj]
             d_act = float(np.max(np.ptp(act[s:t + 1][:, ja], axis=0))) if ja else 0.0
             d_obs = float(np.max(np.ptp(obs[s:t + 1][:, ja], axis=0))) if ja else 0.0
             d_act_deg = d_act * 180 / np.pi
@@ -220,7 +293,7 @@ def main() -> int:
         idx = np.where(ep == e)[0]
         if len(idx) == 0:
             continue
-        e_deg = np.abs(err[idx]) * 180 / np.pi
+        e_deg = np.abs(err[idx][:, cmp_idx]) * 180 / np.pi   # ★ 只用可比列（排除夹爪口径）
         per_frame = e_deg.max(axis=1)
         n = len(idx)
         def seg(sec: float) -> float:
@@ -235,7 +308,7 @@ def main() -> int:
         print(f"  ep{int(e):<7}{head05:>9.2f}°{head1:>9.2f}°{head2:>9.2f}°{tail:>9.2f}°   {v}")
 
     # ---------- 6. 最差关节的时间线 ----------
-    j = JOINTS.index(worst_joint)
+    j = worst_idx
     print(f"\n【⑥ 最差关节 {worst_joint} 的时间线（每 0.5 s 取一点，只打误差 > "
           f"{args.thr_deg}° 的段）】")
     print(f"  {'t(s)':>7}{'action°':>10}{'state°':>10}{'误差°':>10}{'Δaction/帧°':>13}")

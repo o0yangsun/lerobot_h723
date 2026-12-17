@@ -45,8 +45,11 @@ from pathlib import Path
 JOINT_NAMES_6 = [f"joint_{i}" for i in range(1, 7)]  # joint_1 .. joint_6
 GRIPPER_NAME = "gripper"
 
-# 主臂：现在 6 个纯关节。将来加装夹爪舵机、固件扩成 7 路后，把 GRIPPER_NAME 追加进来即可。
-DEFAULT_LEADER_NAMES = list(JOINT_NAMES_6)
+# 主臂：6 个关节 + 1 个夹爪舵机（★ 2026-10-02：固件已扩到 7 路，第 7 路 = ID 7 的 STS3215）。
+#   夹爪的数值语义是 **0.0 = 张开 / 1.0 = 闭合**（不是弧度！）。
+#   主臂第 7 路原始读数是弧度，由 `ArmH723Leader._gripper_to_binary()` 按
+#   `gripper_threshold_rad` 换算成 0/1 后再对外输出，这样两侧键语义一致。
+DEFAULT_LEADER_NAMES = [*JOINT_NAMES_6, GRIPPER_NAME]
 
 # 从臂：6 个关节 + 1 个夹爪 = 7 路（夹爪今天走 0x21 的独立字节，将来会改成普通关节）
 DEFAULT_FOLLOWER_NAMES = [*JOINT_NAMES_6, GRIPPER_NAME]

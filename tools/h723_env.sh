@@ -45,10 +45,12 @@ echo "  venv             = $(command -v python)"
 echo
 echo "可用别名函数（直接敲）："
 echo "  h723-verify [数据集] → 环境+数据集自检（不碰机械臂，先跑这个）"
-echo "  h723-record      → 一键录制（自动解析相机 + 防撞名 + 限速 0.25）"
+echo "  h723-record      → 一键录制（自动解析相机 + 防撞名 + 限速 0.2 + 夹爪 torque）"
 echo "  h723-check       → 数据集结构与数值自检（不给参数就用上次录的）"
 echo "  h723-analyze     → 跟丢/冻结分析（不给参数就用上次录的）"
 echo "  h723-replay [ep] → 回放上次录的数据集（★会真的驱动从臂）"
+echo "  h723-replay [ep] --home → 回放后自动回巢"
+echo "  h723-gohome      → 单独把从臂送回巢位（★会真的驱动从臂）"
 echo "  h723-last        → 打印上次录制的数据集目录名"
 echo "  h723-cams        → 网页版摄像头预览（调焦用）"
 
@@ -66,7 +68,13 @@ h723-cams()    { python "${H723_ROOT}/lerobot_h723/tools/cam_web.py" "$@"; }
 h723-probe()   { python "${H723_ROOT}/lerobot_h723/tools/probe_cameras.py" "$@"; }
 
 h723-replay()  {
-  local d repo
+  local d repo ep=0 home=0 a rc
+  for a in "$@"; do
+    case "$a" in
+      --home) home=1 ;;
+      *) ep="$a" ;;
+    esac
+  done
   d="$(_h723_last_dir)"
   if [ -z "$d" ] || [ ! -d "$d" ]; then
     echo "❌ 找不到上次录制的数据集。先跑一次 h723-record，或手动指定："
@@ -75,10 +83,33 @@ h723-replay()  {
     return 1
   fi
   repo="$(basename "$d")"
-  echo "回放数据集：$repo   episode=${1:-0}"
+  echo "回放数据集：$repo   episode=$ep"
   echo "⚠️ 会真的驱动从臂走完整条轨迹，先清场。"
+  # ★★★ 夹爪必须显式开：`use_gripper` 默认 False ⇒ `has_gripper=False`
+  #   ⇒ `send_action` 里 `if self.has_gripper:` 整段被跳过，
+  #   数据集里明明有第 7 维 `gripper.pos` 却**一声不响地丢掉**（2026-10-19 实测踩到）。
+  #   `gripper_obs_source` 用 state：回放只要动作，不需要实测夹爪位置，
+  #   用 real 反而会在车端发旧格式 0x20 时直接报错。
   lerobot-replay \
       --robot.type=arm_h723_follower --robot.port="$H723_FOLLOWER_PORT" \
       $H723_DISCOVER \
-      --dataset.repo_id="$repo" --dataset.episode="${1:-0}"
+      --robot.use_gripper=true --robot.gripper_control=torque \
+      --robot.gripper_obs_source=state \
+      --dataset.repo_id="$repo" --dataset.episode="$ep"
+  rc=$?
+  if [ $rc -eq 0 ]; then
+    if [ "$home" = "1" ]; then
+      echo
+      echo "=== 回放结束 → 自动回巢 ==="
+      python "${H723_ROOT}/lerobot_h723/tools/home_follower.py"
+    else
+      echo
+      echo "=== 回放结束。从臂停在末端位置 ==="
+      echo "    要收回巢位：h723-gohome      （或下次用 h723-replay $ep --home）"
+    fi
+  fi
+  return $rc
 }
+
+# 单独回巢：与采集流程里的「巢位」语义一致（默认读上次数据集第 0 帧）
+h723-gohome()  { python "${H723_ROOT}/lerobot_h723/tools/home_follower.py" "$@"; }

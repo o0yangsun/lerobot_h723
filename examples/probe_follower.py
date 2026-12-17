@@ -66,9 +66,16 @@ def main() -> int:
 
             pos_s = " ".join(f"{d:+7.2f}" for d in degs)
             vel_s = " ".join(f"{v:+6.1f}" for v in vel)
+            # 夹爪实测值（0x20 新格式 dlen=59 才有；旧固件为 None）
+            if up.gripper_pos_rad is None:
+                grip_meas = "grip=旧格式(无实测值)"
+            else:
+                grip_meas = (f"grip={math.degrees(up.gripper_pos_rad):+6.1f}° "
+                             f"τ={up.gripper_tor_nm:+5.2f}N·m")
             print(
                 f"\r[{age_ms:5.1f}ms] {link.rx_hz(ID_FOLLOWER_UP):5.1f}Hz "
                 f"pos(°) {pos_s} | vel(°/s) {vel_s} | grip={GRIPPER_TXT.get(up.gripper_state, up.gripper_state)} "
+                f"| {grip_meas} | dlen={len(data)} "
                 f"| auto={up.auo_ctrl_mode} | ok={link.parser.ok} bad={link.parser.bad}   ",
                 end="",
             )

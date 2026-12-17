@@ -224,10 +224,26 @@ python lerobot_h723/examples/probe_both_arms.py \
 lerobot-teleoperate \
     --robot.type=arm_h723_follower --robot.port=/dev/ttyACM-follower \
     --robot.id=arm_h723_follower \
+    --robot.max_relative_target=0.2 \
+    --robot.use_gripper=true --robot.gripper_control=torque \
     --teleop.type=arm_h723_leader --teleop.port=/dev/ttyACM-leader \
     --teleop.id=arm_h723_leader \
-    --robot.discover_packages_path=lerobot_arm_h723
+    --teleop.gripper_control=torque \
+    --robot.discover_packages_path=lerobot_arm_h723 \
+    --teleop.discover_packages_path=lerobot_arm_h723
 ```
+
+> ★ **`--robot.max_relative_target=0.2` 不能漏**（漏了 = 完全不限速？不，漏了是默认 `None`
+> 也就是"不限"，但真正的问题是**很多人写 0.05** ⇒ 从臂只剩 13.4 °/s，慢 2.3 倍）。
+> 见 README §七 #16。
+>
+> ★ **夹爪默认是关的**（2026-10-13 补）：leader 的 `joint_names` 默认 7 路（含 `gripper`），
+> 而 follower 的 `use_gripper` 默认 `False`（6 路）⇒ **两边键数不一致、夹爪进不了 action**。
+> 要用夹爪必须补 `--robot.use_gripper=true`，且**两侧 `gripper_control` 取同一个值**
+> （不匹配会静默错位：一边给 −1..+1、另一边按 0/1 读）。
+> `torque` 模式用**已标定**的 center=0 / 死区 5° / 满量程 35° / sign=−1；
+> `binary` 模式需要 `--teleop.gripper_threshold_rad`，**该阈值从未标定**（默认 None 只会告警并透传弧度）。
+> ⚠️ 车端 `GF_POS_VALID` 必须为 1，否则夹爪命令一律被降级成零状态（源码默认 0）。
 
 > ⚠️ 这里填的是 **Python 包名 `lerobot_arm_h723`**，
 > 不是发行名 `lerobot-arm-h723`、也不是 `lerobot_h723.lerobot_arm_h723`。
@@ -339,7 +355,7 @@ h723-record --episodes 30 --episode-time 60 --reset-time 60 --task "把方块从
 
 #### ★★ 手速上限 —— 这条比什么都重要
 
-从臂物理上限 **≈33.6 °/s**（`max_relative_target=0.25` 已经到顶，再大无效）。换算成：
+从臂物理上限 **≈32~34 °/s**（`max_relative_target=0.2` 已拿到 ≈31.3 °/s，给 0.25 也只到 32.4）。换算成：
 
 | 你要摆的行程 | 最快也要用 |
 |---|---|
@@ -424,7 +440,7 @@ lerobot-replay \
 | 参数 | 推荐值 | 说明 |
 |---|---|---|
 | `--episode-time` / `--reset-time` | 60 / 60 | **上限**，实际靠按 `n` 结束 |
-| `--robot.max_relative_target` | **0.25** | ≈33.6 °/s，**已是从臂物理上限**（不加就慢 2.5 倍） |
+| `--robot.max_relative_target` | **0.2** | ≈31.3 °/s（2026-10-13 复测：0.20→0.606 s/31.3 °/s，0.25→0.586 s/32.4 °/s；裸能力 ≈34 °/s）。不加（默认 `None`）或给 0.05 会慢 **2.3~2.4 倍** |
 | `--fps` | 30 | 提频对滞后几乎无效（实测 10→30 Hz 只改善 0.1~0.6°） |
 | `--robot.camera_*_path` | 见 §7.9 | 用 `by-path`，别用 by-id / 索引 |
 | `--robot.lag_warn_rad` | **0.15**（默认） | 跟差告警阈值（rad）；≈8.6°。调大更宽松，`null` 关闭 |
@@ -470,7 +486,7 @@ HuggingFace Hub ⇒ 才暴露出第二个问题。
 |---|---|
 | J3 / J5 跟随滞后明显大于其他路 | 重力负载导致的伺服特性，约为轻载的 3 倍，**提频无效** |
 | 新 episode 开头几秒从臂在"追" | 复位阶段拖太快积累的滞后被 flush，**良性**（见 7.3） |
-| 从臂速度上限 ≈33.6 °/s | `max_relative_target=0.25` 已到从臂物理极限（36.2 °/s 裸能力） |
+| 从臂速度上限 ≈32~34 °/s | `max_relative_target=0.2`（≈31.3 °/s）已接近从臂物理极限（≈34 °/s 裸能力）；给 0.25 只多 1 °/s，没必要 |
 | 相机 by-path 会变 | 换 USB 口就变名 ⇒ `h723-record` 每次开录前自动重新解析 |
 | RealSense D435 插上后要等几秒 | 实测会连续枚举 3 次、中间断开 2 次才稳定 |
 | 车端复位会把从臂拉回 0 | 车端固件 `DMmotorTask_Entry` 上电初始化就有 `pos_ctrl(0)` |

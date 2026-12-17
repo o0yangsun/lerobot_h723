@@ -42,14 +42,24 @@ VENDOR_NAMES = {"8086": "RealSense", "0bda": "USB Cam"}
 
 # --------------------------------------------------------------------- 采集
 class CamStream:
-    def __init__(self, src, width: int, height: int, fps: int, label: str, quality: int = 80):
+    def __init__(self, src, width: int, height: int, fps: int, label: str, quality: int = 80,
+                 rotate: int = 0, fourcc: str | None = None):
         self.src = src
         self.label = label
         self.fps_req = fps
         self.quality = quality
+        # ★ 2026-10-17：机械安装方向可以反（本项目 wrist 相机就是倒装的），
+        #   预览侧必须能翻转，否则"照着这个画面调位置"会把方向调反。
+        #   ⚠️ 录制侧（ArmH723Follower.get_observation）有同名的 camera_*_rotate 配置，
+        #      两边必须同值，否则你看到的和录进去的不是同一个方向。
+        if rotate not in (0, 90, 180, 270):
+            raise ValueError(f"--rotate 只支持 0/90/180/270，收到 {rotate}")
+        self.rotate = rotate
         self.lock = threading.Lock()
         self.jpeg: bytes | None = None
         self.stat = {"fps": 0.0, "focus": 0.0, "size": "-", "ok": False, "err": ""}
+        self.fourcc_act = ""      # 实际协商到的 fourcc（MJPG/YUYV…），HUD 上显示
+        self.fps_req_act = 0.0    # 实际生效的"请求帧率"（注意：wrist 要填 60 才能拿到 30）
         self.best_focus = 0.0
         self.best_at = ""
         self._stop = False
@@ -58,9 +68,19 @@ class CamStream:
         if not self.cap.isOpened():
             self.stat["err"] = f"打不开 {src}"
             return
+        # ★ 2026-10-17：FOURCC 必须先设，再设尺寸/帧率 —— 否则 UVC 驱动会按默认
+        #   (YUYV) 去协商，1280x1024 直接掉到 5 fps（实测）。
+        #   ⚠️ 还有一个坑：**请求 30 fps 会被选到 15 fps 的档位**，请求 60 才落到真正的
+        #   30 fps 模式（1280x1024 + MJPG，实测 30.0 fps）。所以 --fps 填 60 是有意的。
+        if fourcc:
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)      # 只排队最新帧，降延迟
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self.cap.set(cv2.CAP_PROP_FPS, fps)
+        _fc = int(self.cap.get(cv2.CAP_PROP_FOURCC))
+        self.fourcc_act = "".join(chr((_fc >> 8 * i) & 0xFF) for i in range(4)).strip()
+        self.fps_req_act = round(float(self.cap.get(cv2.CAP_PROP_FPS)), 1)
         self.stat["ok"] = True
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -71,6 +91,13 @@ class CamStream:
             if not ok:
                 time.sleep(0.05)
                 continue
+            # ★ 先旋转、再算清晰度/画文字 —— 文字必须在旋转之后画，否则跟着画面一起倒。
+            if self.rotate == 180:
+                frame = cv2.rotate(frame, cv2.ROTATE_180)
+            elif self.rotate == 90:
+                frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+            elif self.rotate == 270:
+                frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             focus = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             n += 1
@@ -85,7 +112,8 @@ class CamStream:
 
             h, w = frame.shape[:2]
             lines = [
-                (f"{self.label}  {w}x{h}  fps {fps_now:4.1f}", (255, 255, 255)),
+                (f"{self.label}  {w}x{h}  {self.fourcc_act or '?'}  fps {fps_now:4.1f}"
+                 f" (req {self.fps_req_act:g})", (255, 255, 255)),
                 (f"focus {focus:7.1f}  best {self.best_focus:7.1f} @{self.best_at}", (0, 255, 255)),
             ]
             for i, (txt, col) in enumerate(lines):
@@ -259,8 +287,17 @@ def main() -> int:
     ap.add_argument("--host", default="0.0.0.0", help="默认 0.0.0.0（同一局域网内其他机器也能看）")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--fps", type=int, default=30,
+                    help="**请求**帧率。⚠️ 有些 UVC 相机（本项目 wrist=YHTek）填 30 会被"
+                         "选到 15 fps 档位，填 60 才落到真正的 30 fps 模式 —— 见 HUD 上的"
+                         "`req` 与实测 fps 对照。")
+    ap.add_argument("--fourcc", default=None, choices=["MJPG", "YUYV"],
+                    help="像素格式。**1280x1024 必须用 MJPG**：默认 YUYV 只有 5 fps，"
+                         "MJPG 能到 30（实测）。录制侧对应 --robot.camera_*_fourcc。")
     ap.add_argument("--quality", type=int, default=80, help="JPEG 质量 1-100")
+    ap.add_argument("--rotate", type=int, default=0, choices=[0, 90, 180, 270],
+                    help="画面旋转角度（顺时针）。机械安装反了就用 180。"
+                         "⚠️ 录制侧有同名的 camera_*_rotate 配置，两边必须同值。")
     args = ap.parse_args()
 
     if args.sources:
@@ -272,7 +309,8 @@ def main() -> int:
         print("❌ 没找到可用相机。试：python tools/cam_web.py --sources 0 6")
         return 1
 
-    streams = [CamStream(s, args.width, args.height, args.fps, guess_label(s), args.quality)
+    streams = [CamStream(s, args.width, args.height, args.fps, guess_label(s), args.quality,
+                         rotate=args.rotate, fourcc=args.fourcc)
                for s in srcs]
     time.sleep(2.0)   # 等首帧
     for c in streams:

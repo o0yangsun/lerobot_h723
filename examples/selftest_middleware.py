@@ -476,7 +476,12 @@ def main() -> int:
         all(abs(got[i] - LEADER_ANGLES[i]) < 1e-4 for i in range(6)),
         f"{[round(v, 4) for v in got]}",
     )
-    check("0x21 的夹爪字节 = 观测到的状态（0=OPEN）", datas[-1][24] == 0, str(datas[-1][24]))
+    # ★ 2026-10-09：车端把 0x21 的夹爪字节当 **int8 归一化指令**（−100..+100）读，
+    #   不再当 0/1 开关。二值模式在【线上】也要发百分比（见 frame.gripper_mode_to_wire）。
+    # ★ 2026-10-10：binary 的幅度由 100 降到 `GRIPPER_BINARY_LEVEL`（默认 40）
+    #   ⇒ 张开 0.4 / 闭合 0.6 N·m（不是满力）。字节仍是二补码。
+    _lvl = int(F.GRIPPER_BINARY_LEVEL)
+    check(f"0x21 的夹爪字节 = OPEN 刻度(+{_lvl})", datas[-1][24] == _lvl, str(datas[-1][24]))
     check("返回的 action 是从臂空间", sorted(sent) == sorted(robot.action_features))
 
     # ---------------------------------------------------------------- 相对限幅
@@ -536,10 +541,13 @@ def main() -> int:
     check("观测有 gripper.pos", "gripper.pos" in obs7, str(sorted(obs7)))
     robot7.send_action({**{f"joint_{i}.pos": 0.0 for i in range(1, 7)}, "gripper.pos": 0.9})
     d7 = decode_written(robot7.link._ser, F.ID_FOLLOWER_TARGET)  # type: ignore[union-attr]
-    check("gripper.pos=0.9 ≥ 阈值 ⇒ 0x21 夹爪字节 = CLOSE(1)", d7[-1][24] == 1, str(d7[-1][24]))
+    check(f"gripper.pos=0.9 ≥ 阈值 ⇒ 夹爪字节 = CLOSE 刻度(−{_lvl} 的二补码)"
+          f" = {(-_lvl) & 0xFF}",
+          d7[-1][24] == ((-_lvl) & 0xFF), str(d7[-1][24]))
     robot7.send_action({**{f"joint_{i}.pos": 0.0 for i in range(1, 7)}, "gripper.pos": 0.1})
     d7 = decode_written(robot7.link._ser, F.ID_FOLLOWER_TARGET)  # type: ignore[union-attr]
-    check("gripper.pos=0.1 < 阈值 ⇒ 夹爪字节 = OPEN(0)", d7[-1][24] == 0, str(d7[-1][24]))
+    check(f"gripper.pos=0.1 < 阈值 ⇒ 夹爪字节 = OPEN 刻度(+{_lvl})",
+          d7[-1][24] == _lvl, str(d7[-1][24]))
     robot7.disconnect()
 
     # ---------------------------------------------------------------- 相机预留位
@@ -556,8 +564,10 @@ def main() -> int:
 
     # ---------------------------------------------------------------- 主臂
     teleop = pkg.ArmH723Leader(pkg.ArmH723LeaderConfig(port="FAKE_LEADER", id="tl"))
-    check("主臂默认 6 路", teleop.joint_names == [f"joint_{i}" for i in range(1, 7)], str(teleop.joint_names))
-    check("feedback_features 非空（可被驱动）", len(teleop.feedback_features) == 6)
+    check("主臂默认 7 路（6 关节 + 夹爪）",
+          teleop.joint_names == [f"joint_{i}" for i in range(1, 7)] + ["gripper"],
+          str(teleop.joint_names))
+    check("feedback_features 非空（可被驱动）", len(teleop.feedback_features) == 7)
     teleop.connect()
     act_l = teleop.get_action()
     ok = all(abs(act_l[f"joint_{i}.pos"] - LEADER_ANGLES[i - 1]) < 1e-4 for i in range(1, 7))
@@ -567,10 +577,10 @@ def main() -> int:
     teleop.send_feedback({f"joint_{i}.pos": 0.7 for i in range(1, 7)})
     dt = decode_written(teleop.link._ser, F.ID_LEADER_TARGET)  # type: ignore[union-attr]
     check("send_feedback 发出 0x61", len(dt) >= 1, f"{len(dt)} 帧")
-    check("0x61 数据段 25 字节", len(dt[-1]) == 25, str(len(dt[-1])))
+    check("0x61 数据段 29 字节（7×4 + 1）", len(dt[-1]) == 29, str(len(dt[-1])))
     gt = [struct.unpack("<i", dt[-1][i * 4 : i * 4 + 4])[0] / 10000 for i in range(6)]
     check("0x61 目标值 == 传进去的 0.7", all(abs(v - 0.7) < 1e-4 for v in gt), f"{[round(v, 4) for v in gt]}")
-    check("0x61 末字节是生效标志 1", dt[-1][24] == 1, str(dt[-1][24]))
+    check("0x61 末字节是生效标志 1", dt[-1][28] == 1, str(dt[-1][28]))
 
     # 缺键应沿用上次值，不清零
     teleop.send_feedback({"joint_1.pos": -0.5})
@@ -592,10 +602,15 @@ def main() -> int:
     _n_before = len(_ser_leader.written)
 
     # ---------------------------------------------------------------- 键一致性检查
-    only_r, only_t = pkg.check_key_alignment(robot7, teleop)  # 7 路 vs 6 路
-    check("7 路从臂 + 6 路主臂 ⇒ 检测出 gripper 缺失", only_r == ["gripper.pos"], f"only_robot={only_r}")
-    only_r2, only_t2 = pkg.check_key_alignment(robot, teleop)
-    check("6 路 vs 6 路 ⇒ 无差异", not only_r2 and not only_t2, f"{only_r2} {only_t2}")
+    # ★ 2026-10-02 起主臂也默认 7 路（固件扩到第 7 路夹爪舵机），
+    #   所以下面两条的"谁多一路"方向与 6 路时代相反。
+    only_r, only_t = pkg.check_key_alignment(robot7, teleop)  # 7 路 vs 7 路
+    check("7 路从臂 + 7 路主臂 ⇒ 无差异（两侧键名已对齐）",
+          not only_r and not only_t, f"only_robot={only_r} only_teleop={only_t}")
+    only_r2, only_t2 = pkg.check_key_alignment(robot, teleop)  # 6 路 vs 7 路
+    check("6 路从臂（未开 use_gripper）vs 7 路主臂 ⇒ 差异恰为 gripper.pos",
+          not only_r2 and only_t2 == ["gripper.pos"],
+          f"only_robot={only_r2} only_teleop={only_t2}")
 
     # 断开两侧：主臂应补 0x63 HOLD；从臂应补一帧「目标 = 当前位置（目标帧）」
     _ser_follower = robot.link._ser                     # type: ignore[union-attr]

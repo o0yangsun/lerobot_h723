@@ -49,6 +49,7 @@ from lerobot_arm_h723.frame import (  # noqa: E402
     ID_LEADER_ENABLE,
     ID_LEADER_TARGET,
     ID_LEADER_UP,
+    LEADER_LIMIT_DEG,          # ★ 2026-10-11 上收到 frame.py（唯一真源），不再本地抄一份
     SerialLink,
     build_frame,
     decode_follower_uplink,
@@ -64,15 +65,7 @@ NJ = FOLLOWER_WIRE_JOINTS
 # --------------------------------------------------------------------------------------
 # 两侧限位（度）—— 发送前的硬检查，任何一路越界就拒绝执行
 # --------------------------------------------------------------------------------------
-# 主臂：控制器固件 usb_pc_link.c 的 usb_pc_soft_min/max_deg（实测行程内缩 3°）
-LEADER_LIMIT_DEG = [
-    (-87.0, 87.0),      # J1  实测 ±90
-    (-167.0, -3.0),     # J2  实测 -170 ~ 0（0 就是端点 ⇒ 只能往负）
-    (3.0, 177.0),       # J3  实测 0 ~ +180（0 就是端点 ⇒ 只能往正）
-    (-177.0, 177.0),    # J4
-    (-22.0, 87.0),      # J5  实测 -25 ~ +90
-    (-177.0, 177.0),    # J6
-]
+# 主臂 `LEADER_LIMIT_DEG` 已从 frame.py 导入（原为本文件与 goto_pose_leader.py 各抄一份）。
 
 # 从臂：车端 DMmotor_task.h 的 MOTOR_x_MIN/MAX_LIMIT（PC 帧，弧度 → 度）
 FOLLOWER_LIMIT_DEG = [

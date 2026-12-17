@@ -32,10 +32,13 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+
+from .joints import FOLLOWER_WIRE_JOINTS
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +56,36 @@ ID_LEADER_UP = 0x60  # 主臂 → PC：关节角 + 使能状态
 ID_LEADER_TARGET = 0x61  # PC → 主臂：目标关节角
 ID_LEADER_ENABLE = 0x62  # PC → 主臂：使能 / 失能
 ID_LEADER_HOLD = 0x63  # PC → 主臂：立即原位保持
+ID_LEADER_BEEP = 0x64  # PC → 主臂：蜂鸣器音型（板载 buzzer，TIM12_CH2/PB15）
+
+# 0x64 BEEP 的语义编码 —— 必须与固件 `User/Module/Buzzer/buzzer.h` 的
+# `BUZZER_CODE_*` / `BUZZER_DRIVE_*` 逐字对齐（改一边就必须改另一边）。
+BEEP_STOP = 0  # 立即停
+BEEP_START = 1  # 1 短：第 N 条开录，可以动手了
+BEEP_END = 2  # 2 短：本条结束（正在存盘）
+BEEP_ATTENTION = 3  # 3 短：回巢完成，等你按 PA15 失能
+BEEP_DONE = 4  # 1 长：全部结束
+BEEP_FAULT = 5  # 5 连急：出错
+BEEP_TONE = 6  # 单音 1 s（drive 决定 PWM/DC）—— 有源/无源判定用
+BEEP_SAVING = 7  # 2 中短"叮咚"：正在存盘（这段有几十秒，别以为卡住了）
+BEEP_HOMING = 8  # "起-起-长"：开始自动回巢，手离开主臂
+BEEP_SELFTEST = 9  # DC 1s / 停 0.5s / PWM 1s / 停 0.5s
+
+BEEP_DRIVE_DEFAULT = 0  # 用固件编译期默认
+BEEP_DRIVE_PWM = 1  # 4 kHz 50% 方波 —— 无源蜂鸣器
+BEEP_DRIVE_DC = 2  # 恒定高电平 —— 有源蜂鸣器
 
 # 车端 / 从臂（0x2x 段）
 ID_FOLLOWER_UP = 0x20  # 从臂 → PC：位置 + 速度 + 夹爪 + auto
 ID_FOLLOWER_TARGET = 0x21  # PC → 从臂：目标位置 + 夹爪 + 状态
 
-MAX_DATA_LEN = 64  # 合法数据段上限（当前最大 51，留足扩展余量）
+MAX_DATA_LEN = 64  # 合法数据段上限（当前最大 59 = 0x20 新格式，留足扩展余量）
+
+# 0x20（从臂 → PC）数据段长度的合法取值。**白名单，不是"不小于"**：
+#   51 = 旧格式：6 位置 + 6 速度 + 3 字节尾部（无夹爪实测值）
+#   59 = 新格式：再追加 夹爪实测位置 int32 + 夹爪实测力矩 int32（2026-10-09）
+# 其它长度 ⇒ 抛错。见 decode_follower_uplink 里"为什么不再长度反推"的说明。
+FOLLOWER_UP_DATA_LENS = (51, 59)
 
 # 弧度定点化倍数（两侧固件一致）
 ANGLE_SCALE = 10000.0
@@ -67,9 +94,147 @@ ANGLE_SCALE = 10000.0
 GRIPPER_OPEN = 0
 GRIPPER_CLOSE = 1
 
+# ★ 2026-10-09 新增 / 2026-10-10 修订：夹爪那个字节有两种"解释"，
+#   由配置切换（两侧各自的 `gripper_control`）：
+#     "binary"（默认）：**温和的二值开合** —— 线上发 ∓GRIPPER_BINARY_LEVEL（默认 ±40），
+#         车端按 |值|/100 × {张开 1.0, 闭合 1.5} N·m 得到力矩上限
+#         ⇒ 张开 0.4 N·m / 闭合 0.6 N·m。**不是满力**，避免"不写 CLI 就直接满力开合"。
+#     "torque"        ：−100..+100 的连续指令，车端算 |值|/100 × 该方向上限
+#         ⇒ 推到 100 才拿到满力（张开 1.0 / 闭合 1.5 N·m）。这是主臂连续映射用的模式。
+#   ⚠️ 两种解释共用同一字节、字节数不变 ⇒ 0x21 的 LEN 仍为 27，协议长度不用改；
+#      但两侧开关必须一致，否则会静默错位（把 50 判成 CLOSE，或把 1 当成 1% 力矩）。
+GRIPPER_TORQUE_SCALE = 100  # ±1.0（归一化）↔ ±100（线上值）
+GRIPPER_TORQUE_MIN = -GRIPPER_TORQUE_SCALE
+GRIPPER_TORQUE_MAX = GRIPPER_TORQUE_SCALE
+#: "binary" 模式实际下发的幅度（线上 int8 百分比）。
+#: 2026-10-10 起由 100（满量程）降到 40 ⇒ 张开 0.4 N·m / 闭合 0.6 N·m。
+#: 想要满力请用 `gripper_control="torque"`（或把 follower 的 gripper_binary_level 调大）。
+GRIPPER_BINARY_LEVEL = 40
+
+
+def gripper_mode_to_wire(mode: int, level: int = GRIPPER_BINARY_LEVEL) -> int:
+    """`Gripper_mode_e`(0/1) → 线上 int8 刻度。**与车端 `gripper_mode_to_cmd()` 同符号约定**。
+
+    车端约定：`cmd 正 = 张开方向`、`cmd 负 = 闭合方向`
+        `Gripper_CLOSE(1)` → −level
+        其他（含 OPEN(0)）  → +level
+
+    ⚠️ 老 PC 直接发 0/1 的时代已经结束：车端现在把该字节当 **int8 百分比** 读，
+       `1` 会被理解成 1%（张开 0.01 N·m）⇒ 夹爪几乎不动。
+       所以二值语义也必须先经过本函数转成百分比再上线。
+
+    ⚠️ 车端 `gripper_mode_to_cmd()`（拨杆/键盘/MCU 档）返回的是 **±100（满量程）** ——
+       那是"人直接下令"的语义，与本函数的 `level` 不同值但**符号约定一致**。
+       两者只是幅度不同，不会错位。
+    """
+    mag = max(1, min(GRIPPER_TORQUE_SCALE, int(round(level))))
+    return -mag if int(mode) == GRIPPER_CLOSE else mag
+
+
+# 夹爪"比例力矩"映射的标定值 —— ★ 唯一真源，其余位置一律引用这里，别抄数字。
+#   ★★ 2026-10-16 用户拍板的新设计（主臂 J7 换成 360° 自由旋转编码器后重定，见 MEMORY.md）：
+#        中性位（读数 0）±15°   ⇒ 死区：夹爪不出力（可自由移动机械臂、不误碰夹爪）
+#        +15° → +90°            ⇒ 张开力矩线性变大
+#        −15° → −90°            ⇒ 闭合力矩线性变大
+#      ⇒ 死区半宽 15°、满量程 75°（= 满力点 90° − 死区 15°）
+#   ★ 设计性质 ①：**满力恰好落在软限位上**（15+75 = 90 = 主臂固件 `usb_pc_soft_max_deg[6]`）
+#     —— 与旧设计同一条规则（旧：5+35 = 40 = 当时的软限位 ±40）。
+#   ★ 设计性质 ②：每 15° 恰好 +20% 力矩（15/30/45/60/75/90 → 0/20/40/60/80/100%）。
+#   ⚠️ 这两个数是【新编码器的度数】；旧的 5°/35° 是【旧舵机的度数】，
+#     两者刻度比例**从未测出** ⇒ 物理手感（要转多大）不能从旧值推算，只能实机调。
+GRIPPER_CENTER_RAD = 0.0
+GRIPPER_DEADBAND_RAD = math.radians(15.0)
+GRIPPER_FULL_SCALE_RAD = math.radians(75.0)
+# ★ 2026-10-13 实机翻转：−1.0 → +1.0。
+#   实测反馈：**主臂第 7 路读数【增大】其实是【张开】方向**（原标定写反了，
+#   表现为"捏紧主臂夹爪、从臂反而张开"）。翻转后与从臂侧的口径统一 ——
+#   车端也是"pos 增大 = 张开"（`GF_POS_OPEN_RAD = +0.30 > GF_POS_CLOSE_RAD`，
+#   闭合端的常量随夹爪机构变，**别在这儿抄具体数字** —— 以 `gripper_force.c` 为准）。
+GRIPPER_TORQUE_SIGN = 1.0
+
+
+def gripper_torque_from_rad(rad: float, *, center_rad: float = GRIPPER_CENTER_RAD,
+                            deadband_rad: float = GRIPPER_DEADBAND_RAD,
+                            full_scale_rad: float = GRIPPER_FULL_SCALE_RAD,
+                            sign: float = GRIPPER_TORQUE_SIGN) -> float:
+    """主臂第 7 路读数(rad) → 归一化力矩指令 −1.0..+1.0（"死区 + 比例 + 限幅"）。
+
+    ★ 这是**唯一实现**：中间层 `ArmH723Leader._gripper_to_torque()` 与
+      `examples/teleop_direct.py` 都调它，避免"两份公式各自漂移"（本项目踩过两次）。
+
+        d = rad − center
+        |d| ≤ 死区  ⇒ 0（夹爪不动）
+        |d| > 死区  ⇒ sign(d) × min((|d| − 死区)/满量程, 1) × 方向系数
+
+    · **方向** = `sign(d)`：往大角度推 = **张开**方向，往小角度推 = **闭合**方向（配合 `sign=+1`）。
+      ⚠️ 方向由 `sign` 决定，而 `sign` 是**实机标定值** ⇒ 一旦"捏紧主臂夹爪、从臂反而张开"，
+      就是把它的符号改反了（2026-10-13 实机就是这么纠正的：−1.0 → +1.0）。
+    · **大小** ∝ `(|d| − 死区)`：离中心越远力矩越大 —— 夹不住时多推一点就能加力。
+    · 用"减掉死区再归一化"而不是"截断"：否则死区边界上力矩会从 0 突跳（冲击）。
+
+    ⚠️ 放在 `frame.py` 是为了**不引入 lerobot 依赖** —— `teleop_direct.py` 宣称
+       "不依赖 lerobot"，从中间层 import 会把这个性质破坏掉。
+    """
+    fs = float(full_scale_rad)
+    if fs <= 0.0:
+        raise ValueError(f"full_scale_rad 必须 > 0，收到 {full_scale_rad!r}")
+    d = float(rad) - float(center_rad)
+    if abs(d) <= float(deadband_rad):
+        return 0.0
+    v = (abs(d) - float(deadband_rad)) / fs
+    if v > 1.0:
+        v = 1.0
+    s = 1.0 if d > 0.0 else -1.0
+    return s * v * float(sign)
+
+
 # 主臂使能状态（0x60 的最后一字节）
 LEADER_UNLOCKED = 0
 LEADER_LOCKED = 1
+
+# --------------------------------------------------------------------------------------
+# ★ 主臂软限位 / 固件驱动参数 —— **唯一真源**
+# --------------------------------------------------------------------------------------
+# 为什么放在库里而不是各 example 里各写一份：
+#   2026-10-11 之前 `goto_pose_leader.py` 与 `sweep_follow.py` **各抄了一份完全相同的表**，
+#   而 `ArmH723Leader.home()` 也要用它 ⇒ 三份。这种"抄一份"的漂移本项目已经踩过两次
+#   （车端 gripper 参数、PC 侧测试模型），所以统一收到这里。
+#
+# 数值来源：控制器固件 `User/Module/Usb_Pc/usb_pc_link.c` 的
+#          `usb_pc_soft_min_deg[]` / `usb_pc_soft_max_deg[]`（实测行程内缩 `USB_PC_SOFT_MARGIN_DEG = 3°`）。
+# ⚠️ 它们是【相对上电/复位基准】的角度 —— 上电时机械臂必须停在测量时的同一姿态，
+#    否则整组限位跟着偏。详见 usb_pc_link.c:85-89 的注释。
+LEADER_LIMIT_DEG: tuple[tuple[float, float], ...] = (
+    (-87.0, 87.0),      # J1  实测 ±90，内缩 3°
+    (-167.0, -3.0),     # J2  实测 -170 ~ 0（0 就是端点 ⇒ 只能往负）
+    (3.0, 177.0),       # J3  实测 0 ~ +180（0 就是端点 ⇒ 只能往正）
+    (-177.0, 177.0),    # J4
+    (-22.0, 87.0),      # J5  实测 -25 ~ +90
+    (-177.0, 177.0),    # J6
+)
+#: 第 7 路（主臂夹爪）的软限位：固件是 ±40（`usb_pc_link.c` 里 J7 单独写死，不叠内缩）。
+LEADER_LIMIT_DEG_GRIPPER: tuple[float, float] = (-40.0, 40.0)
+
+#: 固件实际执行速度：`usb_pc_write_speed = 170` ≈ 12 °/s。
+#: ★ 这条决定了"从当前位置走到目标要多久"，PC 侧的插值步数改不了它。
+LEADER_FW_SPEED_DEG_S = 12.0
+#: `usb_pc_write_limit_deg = 10` —— 固件单帧最多让目标前进一步，天然就是分级逼近。
+LEADER_FW_LIMIT_DEG_PER_FRAME = 10.0
+#: `0x61` 的生效期（ms）。超过就不再写新目标 ⇒ PC 必须**持续下发**。
+LEADER_TARGET_TTL_MS = 200
+
+#: ★★★ `0x61` 数据段必须包含的关节数 —— 固件 `usb_pc_link.h:55`
+#: `USB_PC_DOWN_TARGET_LEN = 29 = 7×4+1`，即**恰好 7 路**。
+#:
+#: ⚠️ 长度不符的后果是**完全静默**的（`usb_pc_link.c:312` 是裸 `break`：
+#: 不计数、不报错，而 `usb_pc_rx_cnt++` 在 switch 之前就已经加过了）。
+#: 于是"按 6 路发"在 7 路固件上的表现是 **帧发出去了、主臂一动不动、零报错** ——
+#: 2026-10-13 实机又踩了一次（`goto_pose_leader.py` 自 7 路扩容起一直如此）。
+#:
+#: ⇒ 组 0x61 载荷时：**长度必须等于板子的实际上报路数**，多出来的路（第 7 路 = 夹爪）
+#:   把目标写成**它当前的实测值**（raw_d≈0 ⇒ 固件连总线事务都不发，不会动它）。
+#:   参考实现：`leader_align.drive_leader_to()`、`ArmH723Leader._drive_targets()`。
+LEADER_DOWN_TARGET_JOINTS = 7
 
 
 # --------------------------------------------------------------------------------------
@@ -237,37 +402,85 @@ def encode_leader_hold() -> bytes:
     return bytes([1])  # 值被固件忽略，仅为凑足 1 字节长度
 
 
+def encode_leader_beep(code: int, repeat: int = 0, drive: int = BEEP_DRIVE_DEFAULT) -> bytes:
+    """0x64 PC → 主臂：蜂鸣器音型。
+
+    载荷恰好 3 字节 `[code, repeat, drive]`（固件 `USB_PC_DOWN_BEEP_LEN=3`）。
+    ⚠️ 长度不符时固件是**裸 `break`**（帧收到了、校验过了、什么都不做，且不报错）
+       —— 和 0x61 那个坑同一个性质，改协议时两边必须同步。
+
+    Args:
+        code: `BEEP_*` 音型编码。
+        repeat: **额外**重复次数。0 = 只播一次；0xFF = 循环直到收到 `BEEP_STOP`
+            （固件侧有 30 s 总时长兜底，PC 掉线不会让蜂鸣器一直叫）。
+        drive: `BEEP_DRIVE_*`。默认 0 = 用固件编译期默认值；
+            1 = 强制 4 kHz PWM；2 = 强制恒定高（用来判有源/无源）。
+    """
+    return bytes([code & 0xFF, repeat & 0xFF, drive & 0xFF])
+
+
 @dataclass
 class FollowerUplink:
     """0x20 解出来的内容。"""
 
     joint_rad: list[float]
     joint_vel_rad_s: list[float]
-    gripper_state: int  # 0 = OPEN, 1 = CLOSE
+    gripper_state: int  # 0 = OPEN, 1 = CLOSE（车端的【命令回显】，不是实测位置）
     auo_ctrl_mode: int  # 车端 auto_ctrl_mode
+    # 车端实测的夹爪位置(rad) / 力矩(N·m)。旧格式帧（dlen=51）两者都是 None。
+    # ⚠️ 位置口径：DM 电机在 MIT 模式下【保持最后一帧命令】，所以夹爪失联时
+    #    这两个值会冻结而不是归零 —— 判活要用帧龄（SerialLink.latest_age_s）。
+    gripper_pos_rad: float | None = None
+    gripper_tor_nm: float | None = None
 
 
 def decode_follower_uplink(data: bytes) -> FollowerUplink:
     """0x20 从臂 → PC。
 
-    数据段布局（长度驱动）：
-        [0 .. 4k-1]            k 个 int32 = 关节位置(弧度×10000)
-        [4k .. 8k-1]           k 个 int32 = 关节速度(弧度/s×10000)
-        [8k]                   1 字节     = 夹爪状态
-        [8k+1]                 1 字节     = 固定 1（车端为兼容上位机写死）
-        [8k+2]                 1 字节     = auto_ctrl_mode
-        ⇒ k = (dlen - 3) // 8
+    数据段布局（★ 固定关节数 + 显式偏移，**不再是长度反推**）：
+
+        [ 0 .. 23]   6 个 int32 = 关节位置(弧度×10000)
+        [24 .. 47]   6 个 int32 = 关节速度(弧度/s×10000)
+        [48]         1 字节     = 夹爪状态（命令回显 0/1）
+        [49]         1 字节     = 固定 1（车端为兼容上位机写死）
+        [50]         1 字节     = auto_ctrl_mode
+        [51 .. 54]   1 个 int32 = 夹爪实测位置(弧度×10000)   ← 2026-10-09 新增
+        [55 .. 58]   1 个 int32 = 夹爪实测力矩(N·m×10000)    ← 2026-10-09 新增
+        ⇒ dlen = 51（旧，无最后 8 字节）或 59（新）
+
+    ⚠️ **为什么不再用 `(dlen-3)//8` 反推关节数**：
+       旧写法在 dlen=59 时会算出 nj = (59-3)//8 = 7，于是把"速度的第 1 个 int32"
+       当成"位置的第 7 个"，夹爪状态与 auto_ctrl_mode 也全部错位 —— 而且**不报错**。
+       固件本来就按【固定下标 4..30】解析，PC 侧保持对称、显式写死才安全。
+       长度不在白名单 ⇒ 立刻抛错（响亮失败 > 静默错位）。
     """
-    nj = (len(data) - 3) // 8
-    if nj < 1:
-        raise ValueError(f"0x20 数据段过短：dlen={len(data)}")
+    dlen = len(data)
+    if dlen not in FOLLOWER_UP_DATA_LENS:
+        raise ValueError(
+            f"0x20 数据段长度 {dlen} 不在白名单 {FOLLOWER_UP_DATA_LENS} 内"
+            "（51=旧格式，无夹爪实测值；59=新格式，含夹爪位置+力矩）。"
+            "长度不符时拒绝按猜测的偏移解析 —— 硬套会静默错位。"
+            "请确认车端固件与 PC 侧是否同批次更新。"
+        )
+    nj = FOLLOWER_WIRE_JOINTS
     pos = _unpack_i32s(data, 0, nj)
     vel = _unpack_i32s(data, nj * 4, nj)
+    tail = nj * 8  # = 48，3 字节尾部（夹爪状态/常量1/auto）的起点
+
+    g_pos: float | None = None
+    g_tor: float | None = None
+    if dlen >= tail + 3 + 8:
+        # 偏移 tail+3 = 51 起是新增的两项；力矩用量程倍数与角度相同（×10000）
+        g_pos = _wire_to_rad(int.from_bytes(data[tail + 3 : tail + 7], "little", signed=True))
+        g_tor = int.from_bytes(data[tail + 7 : tail + 11], "little", signed=True) / ANGLE_SCALE
+
     return FollowerUplink(
         joint_rad=[_wire_to_rad(v) for v in pos],
         joint_vel_rad_s=[_wire_to_rad(v) for v in vel],
-        gripper_state=data[nj * 8],
-        auo_ctrl_mode=data[nj * 8 + 2],
+        gripper_state=data[tail],
+        auo_ctrl_mode=data[tail + 2],
+        gripper_pos_rad=g_pos,
+        gripper_tor_nm=g_tor,
     )
 
 
@@ -287,10 +500,19 @@ def encode_follower_target(
 
     ⚠️ 固件用【固定下标 4..27】解析 6 个关节，所以 k 必须是 6。
       将来从臂夹爪改成普通关节时，固件要同步改成 7 个，这里跟着改。
+
+    `gripper` 是【1 个字节】，含义由 `ArmH723FollowerConfig.gripper_control` 决定（两种互斥）：
+      * "binary"（默认/旧）：`GRIPPER_OPEN`(0) / `GRIPPER_CLOSE`(1)
+      * "torque"（新）      ：归一化力矩指令 −100..+100
+                              ⇒ 车端 τ = cmd/100 × DM7_TAU_MAX（`DMmotor_task.c`）
+    负值按二补码写入（`-50 → 0xCE`），车端用 `(int8_t)Rx_data[28]` 读回。
     """
+    g = int(gripper)
+    if not (-128 <= g <= 127):
+        raise ValueError(f"夹爪字节越界：{g}（必须是 int8 范围 −128..127；负值按二补码写入）")
     return (
         _pack_i32s([_rad_to_wire(v) for v in joint_rad])
-        + bytes([gripper & 0xFF, control_state & 0xFF, process_state & 0xFF])
+        + bytes([g & 0xFF, control_state & 0xFF, process_state & 0xFF])
     )
 
 

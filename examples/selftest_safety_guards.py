@@ -340,9 +340,26 @@ ld5.disconnect()
 fr5 = frames_written(ser5)
 en5 = [data for nid, data in fr5 if nid == F.ID_LEADER_ENABLE]
 check("D3 使能过：disconnect 发 HOLD", F.ID_LEADER_HOLD in [n for n, _ in fr5], "")
-check("D4 使能过：disconnect 撤销扭矩（0x62=0）",
-      len(en5) >= 2 and en5[0] == b"\x01" and en5[-1] == b"\x00",
+# ★ 2026-10-13 默认值翻转（用户要求「主臂 PC 端控制代码永不主动失能」）：
+#   默认 `release_torque_on_disconnect=False` ⇒ disconnect 不再撤销扭矩。
+#   松手的时机归操作手（他会先握住臂、再按板上 PA15），不归程序。
+check("D4 默认（release=False）：使能后 disconnect 只发 HOLD、不去动扭矩（保持锁定）",
+      bool(en5) and all(d != b"\x00" for d in en5),
       "0x62 序列 %s" % [d.hex() for d in en5])
+
+# ---- D4b 显式把 release 打开 ⇒ 才撤销扭矩 ----
+FEEDERS["FAKE_LEADER_D4B"] = one_shot(leader_frame(locked=0))
+ld5b = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_D4B", connect_timeout_s=1.0,
+                                         release_torque_on_disconnect=True))
+ld5b.connect()
+time.sleep(0.2)
+ld5b.enable_torque()
+ser5b2 = ld5b.link._ser  # type: ignore[union-attr]
+ld5b.disconnect()
+en5b = [data for nid, data in frames_written(ser5b2) if nid == F.ID_LEADER_ENABLE]
+check("D4b 显式 release=True：disconnect 发 0x62=0（交还人手自由拖动）",
+      len(en5b) >= 2 and en5b[0] == b"\x01" and en5b[-1] == b"\x00",
+      "0x62 序列 %s" % [d.hex() for d in en5b])
 
 # ---- D5 从臂 disconnect：补发「目标 = 当前位置」 ----
 FEEDERS["FAKE_FOLLOWER_D5"] = one_shot(follower_frame())
