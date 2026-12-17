@@ -339,8 +339,8 @@ check("D2 未使能过：不去动「按键锁定」的状态（不发 0x62）",
       "写出 %s" % [hex(i) for i in sorted(set(ids4))])
 
 # ---- D3 本程序使能过 ⇒ 发 HOLD + 撤销扭矩 ----
-FEEDERS["FAKE_LEADER_D3"] = one_shot(leader_frame(locked=0))
-ld5 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D3", connect_timeout_s=1.0))
+FEEDERS["FAKE_LEADER_D3"] = one_shot(leader_frame(angles=[*LEADER_ANGLES[:6],0.8],locked=0))
+ld5 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D3", connect_timeout_s=1.0, max_stale_s=1.0))
 ld5.connect()
 time.sleep(0.2)
 ld5.enable_torque()
@@ -357,8 +357,8 @@ check("D4 默认（release=False）：使能后 disconnect 只发 HOLD、不去�
       "0x62 序列 %s" % [d.hex() for d in en5])
 
 # ---- D4b 显式把 release 打开 ⇒ 才撤销扭矩 ----
-FEEDERS["FAKE_LEADER_D4B"] = one_shot(leader_frame(locked=0))
-ld5b = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D4B", connect_timeout_s=1.0,
+FEEDERS["FAKE_LEADER_D4B"] = one_shot(leader_frame(angles=[*LEADER_ANGLES[:6],0.8],locked=0))
+ld5b = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D4B", connect_timeout_s=1.0, max_stale_s=1.0,
                                          release_torque_on_disconnect=True))
 ld5b.connect()
 time.sleep(0.2)
