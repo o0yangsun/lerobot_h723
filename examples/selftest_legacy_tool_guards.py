@@ -55,3 +55,31 @@ with tempfile.TemporaryDirectory() as folder:
         assert "UNEXPECTED_SERIAL_OPEN" not in result.stderr, (name,args)
         print("blocked:", name, " ".join(args[2:]))
 print(f"{len(cases)} legacy hardware entry checks passed without opening serial")
+
+
+# Actual dry-run clamp helper, imported without opening either serial link.
+import math
+from teleop_direct import preview_clamp_rad, FOLLOWER_LIMIT_RAD, gripper_wire_from_rad
+expected_limits = [(-2.4, 2.4), (-2.1, .05), (-.05, 2.65),
+                   (-3.14, 3.14), (-.69813, .69813), (-1.57, 1.57)]
+for index, (lo, hi) in enumerate(expected_limits):
+    low, high = lo+math.radians(2), hi-math.radians(2)
+    assert math.isclose(FOLLOWER_LIMIT_RAD[index][0],low)
+    assert math.isclose(FOLLOWER_LIMIT_RAD[index][1],high)
+    assert preview_clamp_rad(index,lo-1)==(low,True)
+    assert preview_clamp_rad(index,hi+1)==(high,True)
+    mid=(low+high)/2
+    assert preview_clamp_rad(index,mid)==(mid,False)
+    for invalid in (float("nan"), float("inf"), -float("inf")):
+        try:
+            preview_clamp_rad(index,invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("nonfinite accepted")
+assert abs(math.degrees(FOLLOWER_LIMIT_RAD[4][1])-38)<.001
+for angle, effort in ((-1,-100),(0,0),(1,100)):
+    assert gripper_wire_from_rad(angle,mode="torque",level=40,close_above=.5,
+                                 sign=1,center_rad=0,deadband_rad=.1,
+                                 full_scale_rad=.9)==effort
+print("6 joint preview limit, nonfinite and torque mapping checks passed")
