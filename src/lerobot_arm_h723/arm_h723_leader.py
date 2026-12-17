@@ -256,6 +256,17 @@ class ArmH723Leader(Teleoperator):
                 f"gripper_control 只能是 'binary' 或 'torque'，收到 {config.gripper_control!r}"
             )
 
+        if not math.isfinite(config.max_stale_s) or config.max_stale_s <= 0:
+            raise ValueError("max_stale_s must be finite and positive")
+        if config.gripper_threshold_rad is not None and not math.isfinite(config.gripper_threshold_rad):
+            raise ValueError("gripper threshold must be finite")
+        if (not math.isfinite(config.gripper_center_rad)
+                or not math.isfinite(config.gripper_deadband_rad)
+                or not math.isfinite(config.gripper_full_scale_rad)
+                or not 0 <= config.gripper_deadband_rad < config.gripper_full_scale_rad
+                or config.gripper_torque_sign not in (-1,1)):
+            raise ValueError("invalid normalized gripper calibration")
+
         self.link: SerialLink | None = None
         # 最近一次【下发的目标值】（send_feedback 会写它；缺键时也要沿用它）
         self._last_action: dict[str, float] = dict.fromkeys((pos_key(n) for n in names), 0.0)
@@ -627,18 +638,8 @@ class ArmH723Leader(Teleoperator):
           官方 SO-101 也在 leader 侧做归一化（角度 → 0~100），做法一致。
         """
         thr = self.config.gripper_threshold_rad
-        if thr is None:
-            if not self._warned_gripper_thr:
-                logger.warning(
-                    "%s 已启用夹爪通道，但 `gripper_threshold_rad` 未设置 ⇒ **直接透传弧度**。"
-                    "从臂侧的 `gripper_close_above`（默认 0.5）是按 0/1 设计的，"
-                    "拿它判弧度基本不会触发闭合。请实测后设置："
-                    "跑 examples/probe_both_arms.py，读主臂夹爪【全张开】【全闭合】两处的第 7 路数值，"
-                    "取中间值填进 --teleop.gripper_threshold_rad。",
-                    self,
-                )
-                self._warned_gripper_thr = True
-            return float(rad)
+        if thr is None or not math.isfinite(thr):
+            raise ValueError("Binary gripper action requires a finite calibrated threshold")
         # 读数 > 阈值 ⇒ 判为【闭合】（默认）。方向相反时开 gripper_invert。
         closed = rad > float(thr)
         if self.config.gripper_invert:
