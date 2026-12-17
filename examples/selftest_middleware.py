@@ -525,12 +525,41 @@ def main() -> int:
     )
     robot4.connect()
     robot4.get_observation()
+    before = len(decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET))
+    rejected = False
+    try:
+        robot4.send_action({"joint_1.pos": 0.3})
+    except ValueError:
+        rejected = True
+    check("first partial action rejected before TX", rejected and len(decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET)) == before)
     robot4.send_action({f"joint_{i}.pos": 0.3 for i in range(1, 7)})
     d4 = decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET)  # type: ignore[union-attr]
     g4 = [struct.unpack("<i", d4[-1][i * 4 : i * 4 + 4])[0] / 10000 for i in range(6)]
     check("affine: joint_1 = -2*0.3+0.5 = -0.1（反向+偏移）", abs(g4[0] - (-0.1)) < 1e-4, f"{g4[0]:.4f}")
     check("affine: 未定义的 joint_3 走恒等映射 = 0.3", abs(g4[2] - 0.3) < 1e-4, f"{g4[2]:.4f}")
+    robot4.send_action({"joint_2.pos": 0.4})
+    d4 = decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET)
+    check("affine missing key reuses follower target, not double mapping",
+          abs(struct.unpack("<i", d4[-1][:4])[0]/10000 + 0.1) < 1e-4)
+    robot4.send_action({"joint_1.pos": float("nan"), "joint_2.pos": 0.4})
+    d4 = decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET)
+    check("affine nonfinite key reuses follower target",
+          abs(struct.unpack("<i", d4[-1][:4])[0]/10000 + 0.1) < 1e-4)
     robot4.disconnect()
+    robot4.connect()
+    check("reconnect invalidates previous observation and command", not robot4._has_obs and not robot4._has_cmd)
+    robot4.disconnect()
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as folder:
+        rejected = False
+        try:
+            pkg.ArmH723Follower(pkg.ArmH723FollowerConfig(
+                port="FAKE_FOLLOWER", id="missing-map", mapping_mode="affine",
+                mapping_file=str(Path(folder)/"missing.json")))
+        except FileNotFoundError:
+            rejected = True
+        check("missing affine calibration fails before connecting", rejected)
 
     # ---------------------------------------------------------------- 从臂 7 路（夹爪）
     robot7 = pkg.ArmH723Follower(pkg.ArmH723FollowerConfig(port="FAKE_FOLLOWER", id="t7", use_gripper=True))
