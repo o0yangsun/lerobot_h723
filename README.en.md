@@ -1,3 +1,5 @@
+[![Hardware-free checks](https://github.com/o0yangsun/lerobot_h723/actions/workflows/ci.yml/badge.svg?branch=docs%2Fopen-source-readiness)](https://github.com/o0yangsun/lerobot_h723/actions/workflows/ci.yml)
+
 # H723 hardware integration for LeRobot
 
 A Python middleware project connecting custom STM32H723 leader and follower robotic arms to LeRobot through USB CDC.
