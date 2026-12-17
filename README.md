@@ -1,5 +1,11 @@
 # lerobot_arm_h723
 
+[![Hardware-free checks](https://github.com/o0yangsun/lerobot_h723/actions/workflows/ci.yml/badge.svg?branch=review%2Flatest-protocol)](https://github.com/o0yangsun/lerobot_h723/actions/workflows/ci.yml)
+
+[English overview](README.en.md) · [Apache-2.0](LICENSE) · [Contributing](CONTRIBUTING.md)
+
+关联固件：[主臂 UserController/vla](https://github.com/o0yangsun/UserController/tree/vla) · [车端 Engineering_Robot_H723_/vla](https://github.com/o0yangsun/Engineering_Robot_H723_/tree/vla)
+
 让 **LeRobot** 驱动「自定义控制器（主臂）+ 车端（从臂）」的中间层。
 
 > ## 📌 协作/接手前请先读 [`TOOLS_GUIDE.md`](TOOLS_GUIDE.md)
