@@ -11,3 +11,7 @@ The current protocol supports seven-channel leader feedback, six-axis follower f
 Hardware-free protocol checks: `python examples/selftest_current_wire.py`. See CI for actual results. Install into an existing compatible LeRobot environment using `pip install -e .`. Upstream compatibility and hardware validation are separate checks.
 
 See [safety review](docs/safety.md) before motion. Apache-2.0 applies to this repository, not automatically to linked firmware.
+
+## Reproduce the review candidate
+
+Start with the [bilingual deployment guide](docs/deployment.md), [three-repository CI evidence](docs/three-repo-regression.md), [license inventory](docs/firmware-third-party-audit.md), and [release checklist](docs/release-checklist.md). Both linked firmware review candidates have compiled in Debug and Release; the current watchdog/stream adapters remain host-only. The owner-confirmed vehicle policy is to retain the last valid command during communication loss; this is not an emergency stop. New hardware acceptance and recovery policy approval remain outstanding. Do not run motion examples based solely on CI success.
