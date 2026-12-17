@@ -329,6 +329,9 @@ class ArmH723Leader(Teleoperator):
         if self.is_connected:
             raise DeviceAlreadyConnectedError(f"{self} 已连接")
 
+        if self.config.home_on_connect:
+            raise ValueError("Review candidate: automatic home on connect is blocked; use read-only preview")
+
         # Do not use a previous session's measurement as the first new sample.
         self.last_frame_mono = 0.0
         self.last_locked = -1
@@ -374,8 +377,7 @@ class ArmH723Leader(Teleoperator):
         #   默认关闭（`home_on_connect = False`）—— 它会自己发 0x62 打开扭矩，
         #   绕过"给主臂上电是人为动作"那道闸门，必须是显式选择。详见配置项注释。
         #   放在"已连上"之后：确保 0x60 在流，`home()` 读得到现场。
-        if self.config.home_on_connect:
-            self.home()
+        # Automatic home is rejected before opening the link on this review branch.
 
     # ------------------------------------------------------------- 回巢巢位
     def _nest_plausible(self, pose: list[float] | None) -> tuple[bool, str]:
@@ -389,6 +391,8 @@ class ArmH723Leader(Teleoperator):
         if not pose or len(pose) < 6:
             return False, "姿态读不到"
         vals = [float(v) for v in pose[:6]]
+        if not all(math.isfinite(v) for v in vals):
+            return False, "nonfinite pose"
         if all(abs(v) < 1e-6 for v in vals):
             # ★ 全 0 **不能当故障判**：`sts3215_angle_get()` 的"首次成功读只同步基准、
             #   不累加"决定了主臂刚复位时 six 路必然都是 0.000 —— 这是正常态。
@@ -432,9 +436,10 @@ class ArmH723Leader(Teleoperator):
                         str(self.config.nest_deg_csv).replace(" ", "").split(",") if x != ""]
             except ValueError:
                 vals = []
-            if len(vals) < 6:
-                logger.error("%s nest_deg_csv 解析失败（收到 %r）⇒ 退回连接时捕获",
-                             self, self.config.nest_deg_csv)
+            if len(vals) != 6 or not all(math.isfinite(v) for v in vals):
+                self.home_nest_deg = None
+                self.nest_ok = False
+                raise ValueError("Explicit nest requires six finite angles; no fallback")
             else:
                 self.home_nest_deg = [round(v, 3) for v in vals[:6]]
                 ok, why = self._nest_plausible(self.home_nest_deg)
@@ -676,6 +681,7 @@ class ArmH723Leader(Teleoperator):
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} 未连接")
         assert self.link is not None
+        self._reverse_pose(require_locked=False)
         self.link.send(build_frame(ID_LEADER_ENABLE, encode_leader_enable(True)))
         self._torque_enabled = True
         logger.info("%s 已发送使能（锁定）", self)
@@ -740,14 +746,9 @@ class ArmH723Leader(Teleoperator):
           人手一碰就漂 —— 下一条的第一帧会把从臂带到一个谁都没预期的位置。
           结束时立刻把两边都冻住，状态才一致。
         """
-        if not self.is_connected or self.link is None:
-            return
-        try:
-            self.hold()
-            time.sleep(0.03)      # 让 0x63 先被固件消费掉
-            self.enable_torque()
-        except Exception as e:  # noqa: BLE001
-            logger.debug("%s lock_here 失败（忽略）：%s", self, e)
+        # No wire acknowledgement proves HOLD was consumed or all goals
+        # were updated. A fixed delay is not an authority/ordering barrier.
+        raise RuntimeError("Review candidate: automatic HOLD-to-enable sequence blocked pending firmware acknowledgement review")
 
     # ------------------------------------------------------------------ 回零
     def _read_pose_deg(self, timeout: float = 2.0) -> tuple[list[float] | None, int | None]:
@@ -761,9 +762,16 @@ class ArmH723Leader(Teleoperator):
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
             got = self.link.latest(ID_LEADER_UP)
-            if got is not None and (time.perf_counter() - got[0]) < 0.3:
-                up = decode_leader_uplink(got[1])
-                return [math.degrees(v) for v in up.joint_rad], up.locked
+            if got is not None:
+                age = time.perf_counter() - got[0]
+                if math.isfinite(age) and 0 <= age <= self.config.max_stale_s:
+                    try:
+                        up = decode_leader_uplink(got[1])
+                    except ValueError:
+                        return None, None
+                    if up.locked not in (0, LEADER_LOCKED):
+                        return None, None
+                    return [math.degrees(v) for v in up.joint_rad], up.locked
             time.sleep(0.02)
         return None, None
 
@@ -775,22 +783,7 @@ class ArmH723Leader(Teleoperator):
         所以提高这里的频率不会让它更快（改了也没用），只会白占带宽。
         `hard_deadline` = 绝对时间戳（`time.perf_counter()` 系），到点立即停。
         """
-        assert self.link is not None
-        payload = encode_leader_target([math.radians(v) for v in targets_deg], self.config.target_flag)
-        frame = build_frame(ID_LEADER_TARGET, payload)
-        period = 1.0 / rate
-        n = 0
-        t0 = time.perf_counter()
-        while True:
-            now = time.perf_counter()
-            if now - t0 >= secs:
-                break
-            if hard_deadline is not None and now >= hard_deadline:
-                break
-            self.link.send(frame)
-            n += 1
-            time.sleep(period)
-        return n
+        raise RuntimeError("Review candidate: legacy direct home target loop blocked")
 
     def home(self, verbose: bool = True, dry_run: bool = False) -> dict:
         """把主臂驱动回 `home_target_deg`（默认六路全 0）。
@@ -853,12 +846,25 @@ class ArmH723Leader(Teleoperator):
             res["elapsed_s"] = round(time.perf_counter() - t_start, 2)
             return res
 
+        if not dry_run:
+            return _finish("review_leader_home_blocked", False)
+        if self.config.home_move_gripper:
+            return _finish("review_sensor_only_gripper", False)
+        if (len(self.config.home_target_deg) not in (6,7)
+                or not all(math.isfinite(v) for v in self.config.home_target_deg)
+                or not all(math.isfinite(v) and v >= 0 for v in (self.config.home_tol_deg,self.config.home_hold_s,self.config.home_bias_max_deg))
+                or not math.isfinite(self.config.home_max_s) or self.config.home_max_s <= 0
+                or type(self.config.home_rounds) is not int or self.config.home_rounds < 1):
+            return _finish("invalid_home_config", False)
+
         # ---- ① 读现场 ----
         cur0, locked0 = self._read_pose_deg(timeout=3.0)
         if cur0 is None:
             logger.warning("%s 回零失败：3 秒内没有 0x60 上报帧", self)
             return _finish("no_uplink", False)
         nj = len(cur0)
+        if nj != 7:
+            return _finish("current_seven_channel_required", False)
         res["start_deg"] = [round(v, 2) for v in cur0]
 
         want = [float(x) for x in self.config.home_target_deg]
@@ -1064,7 +1070,7 @@ class ArmH723Leader(Teleoperator):
               and res["worst_deg"] <= float(self.config.home_tol_deg) + 1e-6)
         return _finish("ok" if ok else "not_converged", ok)
 
-    def _reverse_pose(self):
+    def _reverse_pose(self, *, require_locked: bool = True):
         """Require a fresh current-format measurement, not cached actions."""
         if not self.is_connected or self.link is None:
             raise DeviceNotConnectedError(f"{self} not connected")
@@ -1086,7 +1092,7 @@ class ArmH723Leader(Teleoperator):
         if len(up.joint_rad) != 7 or up.locked not in (0, LEADER_LOCKED):
             self._stale_since = now
             raise DeviceNotConnectedError("Current seven-channel leader feedback required; motion latched")
-        if up.locked != LEADER_LOCKED:
+        if require_locked and up.locked != LEADER_LOCKED:
             raise DeviceNotConnectedError("Leader not confirmed locked by current feedback")
         return up
 
