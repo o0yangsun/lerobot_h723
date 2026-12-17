@@ -181,7 +181,8 @@ class ArmH723FollowerConfig(RobotConfig):
 
     # ── 读取 ──
     max_stale_s: float = 0.3
-    hold_last_on_stale: bool = True
+    # Legacy diagnostic cache opt-in; never authorizes motion after loss.
+    hold_last_on_stale: bool = False
 
     # ── 相机（预留两个位置）──
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
@@ -365,6 +366,7 @@ class ArmH723Follower(Robot):
         # 注意语义与主臂不同：0x20 断了**不会**让从臂停住（目标来自主臂），
         # 但它会让 observation.state 卡住不动 ⇒ 污染数据集，必须能事后查出来。
         self._stale_since: float | None = None
+        self._motion_fault = False
 
         # ---------- 映射 ----------
         self.joint_map = self._build_mapping()
@@ -554,6 +556,7 @@ class ArmH723Follower(Robot):
         self._has_cmd = False
         self.last_frame_mono = 0.0
         self._stale_since = None
+        self._motion_fault = False
         self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
         for cam in self.cameras.values():
             cam.connect()
@@ -625,8 +628,9 @@ class ArmH723Follower(Robot):
         # 0/1 feedback state into a signed gripper effort command.
         try:
             age = time.perf_counter() - self.last_frame_mono
-            if (hold_position and self._has_obs and self._has_cmd and self.last_frame_mono > 0
+            if (hold_position and not self._motion_fault and self._has_obs and self._has_cmd and self.last_frame_mono > 0
                     and 0 <= age <= self.config.max_stale_s):
+                self._require_motion_feedback()
                 self.link.send(
                     build_frame(
                         ID_FOLLOWER_TARGET,
@@ -652,6 +656,42 @@ class ArmH723Follower(Robot):
         logger.info("%s 已断开", self)
 
     # ------------------------------------------------------------------ 读
+    def _feedback_fault(self, reason: str) -> None:
+        if not self._motion_fault:
+            logger.warning("%s follower feedback fault: %s; motion latched", self, reason)
+        self._motion_fault = True
+        if self._stale_since is None:
+            self._stale_since = time.perf_counter()
+        raise DeviceNotConnectedError(f"{self} {reason}; motion latched")
+
+    def _fresh_feedback(self):
+        if self.link is None or not self.link.is_open:
+            self._feedback_fault("follower link closed")
+        got = self.link.latest(ID_FOLLOWER_UP)
+        if got is None:
+            self._feedback_fault("missing 0x20")
+        ts, data = got
+        age = time.perf_counter() - ts
+        limit = self.config.max_stale_s
+        if not math.isfinite(age) or age < 0 or not math.isfinite(limit) or limit <= 0 or age > limit:
+            self._feedback_fault("stale or invalid 0x20 timestamp")
+        try:
+            up = decode_follower_uplink(data)
+        except ValueError:
+            self._feedback_fault("invalid 0x20 payload")
+        if self.has_gripper and self.config.gripper_obs_source == "real" and up.gripper_pos_rad is None:
+            self._feedback_fault("0x20 missing required gripper measurement")
+        return ts, up
+
+    def _require_motion_feedback(self) -> None:
+        if self._motion_fault:
+            raise DeviceNotConnectedError(f"{self} follower motion latched; supervised restart required")
+        ts, _ = self._fresh_feedback()
+        age = time.perf_counter() - self.last_frame_mono
+        if (not self._has_obs or not math.isfinite(age) or age < 0
+                or age > self.config.max_stale_s or self.last_frame_mono > ts):
+            self._feedback_fault("no recent decoded follower observation")
+
     def get_observation(self) -> RobotObservation:
         if self.link is None:
             raise DeviceNotConnectedError(f"{self} 未连接")
@@ -659,51 +699,13 @@ class ArmH723Follower(Robot):
 
         obs_dict: RobotObservation = {}
 
-        got = self.link.latest(ID_FOLLOWER_UP)
-        if got is None:
-            # ★ 从未收到过帧 ⇒ **必须报错，不能返回全 0 观测**。
-            #   全 0 会同时污染两件事：① 数据集里的 observation.state 变成假的；
-            #   ② 相对限幅的基准被设成 0（于是第一帧的限幅完全失效）。
-            #   "沿用上次值"只在确实有过一次真实读数时才有意义。
-            raise DeviceNotConnectedError(
-                f"{self} 还没收到任何 0x20 帧 —— 拒绝返回全 0 观测。请检查：车端串口/USB、"
-                "TransmissionTask 是否在跑 ArmJointDataPack()、串口号是否与主臂搞反。"
-            )
-
-        age = time.perf_counter() - got[0]
-        if age > self.config.max_stale_s:
-            if not self.config.hold_last_on_stale:
-                raise DeviceNotConnectedError(f"{self} 收不到有效的 0x20 帧（已过期 {age * 1e3:.0f} ms）")
-            # ★★ 与主臂侧同一处补丁：**收到过帧 ≠ 成功解码过**。
-            #   若这一帧在第一次读之前就已过期，下面的"沿用上次值"会返回
-            #   _last_obs_pos_rad 的初值 = 全 0，于是数据集里的 observation.state
-            #   与相对限幅基准都变成假的（0）。
-            #   ⇒ 判据用 _has_obs（只在成功解码时置 True），而不是"帧是否存在"。
-            if not self._has_obs:
-                raise DeviceNotConnectedError(
-                    f"{self} 收到过 0x20 帧但从未成功解码（第一次读时已过期 {age * 1e3:.0f} ms）"
-                    " —— 拒绝返回全 0 观测（会污染数据集 state，并让相对限幅基准失效）。"
-                    "请检查车端是否稳定上报，或把 max_stale_s 调大。"
-                )
-            # ★ 提到 WARNING 并只在断流开始/结束各打一条。
-            #   语义提醒：0x20（车端→PC 反馈）断了**不会**让从臂停住 ——
-            #   目标是主臂给的。它坏的是 observation.state（卡住不动）⇒ 污染数据集。
-            #   所以"从臂不动"若是真的，问题在主臂侧或从臂执行侧，不在这里。
-            if self._stale_since is None:
-                self._stale_since = time.perf_counter()
-                logger.warning(
-                    "%s ★反馈断流开始：已 %.0f ms 没收到新的 0x20（阈值 %.0f ms）"
-                    " ⇒ observation.state 会冻结在上一帧，采到的数据不可信。",
-                    self, age * 1e3, self.config.max_stale_s * 1e3,
-                )
+        try:
+            ts, up = self._fresh_feedback()
+        except DeviceNotConnectedError:
+            # Explicit diagnostic opt-in only. The motion fault remains latched.
+            if not self.config.hold_last_on_stale or not self._has_obs:
+                raise
         else:
-            # 恢复（之前断流过）
-            if self._stale_since is not None:
-                logger.warning("%s ★反馈断流结束：共 %.2f s",
-                               self, time.perf_counter() - self._stale_since)
-                self._stale_since = None
-            ts, data = got
-            up = decode_follower_uplink(data)
             self.last_frame_mono = ts
             self.rx_count += 1
             # ★ 反馈帧 → 目标帧（J1/J4/J6 反号，见 joints.FOLLOWER_FEEDBACK_SIGN）。
@@ -807,6 +809,7 @@ class ArmH723Follower(Robot):
                 "且缺键时会退化成把从臂拉向零位）。请先调用 get_observation()。"
             )
 
+        self._require_motion_feedback()
         mapping = self.joint_map
         rel_cap = self.config.max_relative_target
         warned_soft = False
@@ -916,6 +919,7 @@ class ArmH723Follower(Robot):
             control_state=self.config.control_state,
             process_state=self.config.pc_ctrl_process_state,
         )
+        self._require_motion_feedback()  # recheck after calculation, immediately before TX
         self.link.send(build_frame(ID_FOLLOWER_TARGET, payload))
 
         self._last_cmd_rad = targets_rad
@@ -1043,6 +1047,12 @@ class ArmH723Follower(Robot):
             logger.warning("%s 回巢：还没有任何从臂观测 ⇒ 拒绝动作", self)
             return _finish("no_obs")
 
+        try:
+            self.get_observation()
+            self._require_motion_feedback()
+        except DeviceNotConnectedError:
+            return _finish("stale_uplink")
+
         nest = self._resolve_home_target()
         if nest is None:
             return _finish("no_target")
@@ -1097,6 +1107,7 @@ class ArmH723Follower(Robot):
                     action[pos_key(name)] = float(av)
             if self.has_gripper and gval is not None:
                 action[pos_key(GRIPPER_NAME)] = float(gval)
+            self.get_observation()
             self.send_action(action)
 
         def _wait_settled() -> None:
@@ -1157,8 +1168,11 @@ class ArmH723Follower(Robot):
                                    self, self.config.home_timeout_s)
                     return _finish("timeout")
                 f = k / n_steps
-                _send([anchor[i] + (want[i] - anchor[i]) * f
-                       for i in range(FOLLOWER_WIRE_JOINTS)])
+                try:
+                    _send([anchor[i] + (want[i] - anchor[i]) * f
+                           for i in range(FOLLOWER_WIRE_JOINTS)])
+                except DeviceNotConnectedError:
+                    return _finish("stale_uplink")
                 res["steps"] += 1
                 time.sleep(period)
             anchor = list(want)                 # ★ 下一轮从这里接着走，不回跳
@@ -1167,6 +1181,7 @@ class ArmH723Follower(Robot):
             # ---- 停稳之后复测：此时残差只剩**静态欠量**（真停不到位），补它才对症 ----
             try:
                 self.get_observation()
+                self._require_motion_feedback()
             except Exception as e:              # noqa: BLE001
                 logger.warning("%s 回巢：读观测失败（%s）⇒ 中止", self, e)
                 return _finish("no_obs")
@@ -1195,6 +1210,7 @@ class ArmH723Follower(Robot):
             _send(list(anchor))
             _wait_settled()
             self.get_observation()
+            self._require_motion_feedback()
             res["final_deg"] = [round(math.degrees(v), 2) for v in self._last_obs_pos_rad]
             res["worst_deg"] = round(
                 max(abs(eff[i] - self._last_obs_pos_rad[i])
@@ -1203,7 +1219,8 @@ class ArmH723Follower(Robot):
             res["ok"] = res["worst_deg"] <= float(self.config.home_settle_deg) + 1e-6
         except Exception as e:                  # noqa: BLE001
             logger.warning("%s 回巢收尾失败：%s", self, e)
-            return _finish("finish_failed")
+            res["ok"] = False
+            return _finish("stale_uplink" if self._motion_fault else "finish_failed")
 
         # ★ 2026-10-17 修：原来先打日志、后调 _finish()，而 elapsed_s 是在
         #   _finish() 里才算的 ⇒ 日志永远打 "0.0s"（实测踩到：60 步 / 0.0s）。
