@@ -33,6 +33,8 @@ class Gate:
     grant_at: int = field(default=0, init=False)
     last_action_at: int = field(default=0, init=False)
     last_seq: int = field(default=-1, init=False)
+    last_issued: int = field(default=-1, init=False)
+    recovery_required: bool = field(default=False, init=False)
     samples: dict = field(default_factory=dict, init=False)
     held: bytes | None = field(default=None, init=False)
     accepted_count: int = field(default=0, init=False)
@@ -52,6 +54,7 @@ class Gate:
         self.state=State.FAULT_LATCHED
         self.mode=None
         self.reason=reason
+        self.recovery_required=True
 
     def poll(self, now):
         if type(now) is not int or now < self.now:
@@ -71,6 +74,7 @@ class Gate:
         self.samples.clear()
         self.mode=None
         self.last_seq=-1
+        self.last_issued=-1
         self.reason=""
         return True
 
@@ -78,7 +82,7 @@ class Gate:
         self.poll(now)
         if self.state is not State.DISCONNECTED or not self._new_epoch(epoch):
             return False
-        self.state=State.RECOVERY_PENDING if self.accepted_count else State.READ_ONLY
+        self.state=State.RECOVERY_PENDING if self.recovery_required else State.READ_ONLY
         return True
 
     def disconnect(self, now):
@@ -131,6 +135,7 @@ class Gate:
         self.state=State.ACTIVE
         self.mode=mode
         self.grant_at=self.last_action_at=now
+        self.recovery_required=True
         return True
 
     def action(self, now, epoch, mode, seq, issued_at, payload, *, validated):
@@ -138,10 +143,11 @@ class Gate:
         if (self.state is not State.ACTIVE or type(epoch) is not int or epoch != self.epoch
                 or mode != self.mode or type(seq) is not int or seq <= self.last_seq
                 or type(issued_at) is not int or not self.grant_at <= issued_at <= now
-                or now-issued_at >= self.action_ttl or validated is not True
+                or issued_at < self.last_issued or now-issued_at >= self.action_ttl or validated is not True
                 or type(payload) is not bytes or not payload):
             return False
         self.last_seq=seq
+        self.last_issued=issued_at
         self.last_action_at=now
         self.accepted_count+=1
         # Only vehicle commands are retained here. Reverse-leader commands
