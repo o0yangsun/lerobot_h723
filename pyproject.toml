@@ -15,6 +15,7 @@ requires-python = ">=3.12"
 #    请确保在已激活的 lerobot 环境里安装本包（README 有说明）。
 dependencies = [
     "pyserial>=3.5",
+    "numpy>=1.26",
 ]
 
 [tool.setuptools.packages.find]
