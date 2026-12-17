@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
+from numbers import Real
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -280,6 +281,8 @@ class ArmH723Follower(Robot):
             names = list(JOINT_NAMES_6)
             if config.use_gripper:
                 names.append(GRIPPER_NAME)
+        if names not in (JOINT_NAMES_6, [*JOINT_NAMES_6, GRIPPER_NAME]):
+            raise ValueError("Joint names must follow the six fixed wire channels, optionally gripper last")
         self.joint_names = names
 
         # 前 6 路走 0x21 的关节数组；夹爪走独立字节
@@ -317,6 +320,8 @@ class ArmH723Follower(Robot):
                 "请开 use_gripper=True，或在 joint_names 里带上 'gripper'"
             )
 
+        self._validate_numeric_config()
+
         # ---- 回巢参数校验（fail fast，别等到 episode 结束要回巢时才发现拼错）----
         if config.home_gripper not in ("hold", "free", "open", "close"):
             raise ValueError(
@@ -328,7 +333,7 @@ class ArmH723Follower(Robot):
                 "home_speed_deg_s 必须落在 (0, 60]（从臂裸能力约 34°/s，"
                 f"给太大等于让它全速冲），收到 {config.home_speed_deg_s!r}"
             )
-        if float(config.home_fps) <= 0.0:
+        if not math.isfinite(config.home_fps) or float(config.home_fps) <= 0.0:
             raise ValueError(f"home_fps 必须 > 0，收到 {config.home_fps!r}")
         self._home_target_rad: list[float] | None = None
         if config.home_target_deg_csv:
@@ -339,6 +344,8 @@ class ArmH723Follower(Robot):
                     f"收到 {len(raw)} 个：{config.home_target_deg_csv!r}"
                 )
             self._home_target_rad = [math.radians(float(x)) for x in raw]
+            if not all(math.isfinite(x) for x in self._home_target_rad):
+                raise ValueError("home target must be finite")
         # 「巢位」= 第一条 episode 开始时的实测姿态（见 get_observation 里的捕获点）
         self._nest_rad: list[float] | None = None
         self._nest_pending: bool = False
@@ -383,6 +390,45 @@ class ArmH723Follower(Robot):
         self.cameras = make_cameras_from_configs(self._build_camera_configs())
 
     # ------------------------------------------------------------------ 内部
+    @staticmethod
+    def _finite_number(value, label: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise ValueError(f"{label}: expected real scalar")
+        try:
+            value = float(value)
+        except (OverflowError, ValueError) as e:
+            raise ValueError(f"{label}: invalid scalar") from e
+        if not math.isfinite(value):
+            raise ValueError(f"{label}: non-finite value")
+        return value
+
+    def _validate_numeric_config(self) -> None:
+        cfg = self.config
+        num = self._finite_number
+        if len(cfg.feedback_sign) != 6 or any(num(v,"feedback_sign") not in (-1,1) for v in cfg.feedback_sign):
+            raise ValueError("feedback_sign must contain six signs +/-1")
+        if num(cfg.max_stale_s,"max_stale_s") <= 0:
+            raise ValueError("max_stale_s must be positive")
+        if not 0 <= num(cfg.gripper_close_above,"gripper_close_above") <= 1:
+            raise ValueError("gripper threshold outside normalized range")
+        cap = cfg.max_relative_target
+        if cap is not None:
+            caps = cap if isinstance(cap,dict) else {n:cap for n in self.wire_joints}
+            for name,value in caps.items():
+                if name not in self.wire_joints or num(value,"relative cap") < 0:
+                    raise ValueError("invalid relative cap channel/value")
+        for name,bounds in (cfg.joint_soft_limits_deg or {}).items():
+            if name not in self.wire_joints or len(bounds)!=2:
+                raise ValueError("invalid soft limit channel/shape")
+            if num(bounds[0],"lower limit") > num(bounds[1],"upper limit"):
+                raise ValueError("reversed soft limits")
+        for name,values in (cfg.mapping_inline or {}).items():
+            if name not in self.wire_joints or len(values)!=2:
+                raise ValueError("invalid inline calibration channel/shape")
+            if abs(num(values[0],"mapping slope")) < 1e-9:
+                raise ValueError("noninvertible mapping slope")
+            num(values[1],"mapping offset")
+
     def _build_mapping(self) -> JointMapSet:
         cfg = self.config
         if cfg.mapping_inline:
@@ -397,6 +443,12 @@ class ArmH723Follower(Robot):
             )
             if path.is_file():
                 js = JointMapSet.load(path)
+                if set(js.maps) != set(self.wire_joints):
+                    raise ValueError("Affine file requires exactly six explicit joint calibrations")
+                for name,m in js.maps.items():
+                    if abs(self._finite_number(m.a,name)) < 1e-9:
+                        raise ValueError("noninvertible mapping slope")
+                    self._finite_number(m.b,name)
                 logger.info("已加载主从映射标定：%s\n%s", path, js.describe())
                 return js
             raise FileNotFoundError(f"mapping_mode=affine requires calibration file: {path}")
@@ -814,20 +866,22 @@ class ArmH723Follower(Robot):
         rel_cap = self.config.max_relative_target
         warned_soft = False
 
+        expected = set(self.action_features)
+        if set(action) != expected:
+            raise ValueError(f"Action keys mismatch: missing={expected-set(action)}, unexpected={set(action)-expected}")
+        values = {k:self._finite_number(v,k) for k,v in action.items()}
+        if self.has_gripper:
+            g = values[pos_key(GRIPPER_NAME)]
+            lo = -1.0 if self.config.gripper_control == "torque" else 0.0
+            if not lo <= g <= 1.0:
+                raise ValueError("Gripper action outside normalized range")
+
         targets_rad: list[float] = []
         for i, name in enumerate(self.wire_joints):
             key = pos_key(name)
-            raw = float(action[key]) if key in action else None
-            if raw is None or not math.isfinite(raw):
-                if not self._has_cmd:
-                    raise ValueError(f"First action requires a finite value for {key}")
-                if not self._warned_missing_key:
-                    logger.warning("%s missing/non-finite %s: reuse last target in follower frame", self, key)
-                    self._warned_missing_key = True
-                # _last_cmd_rad is ALREADY in follower/target coordinates.
-                val = self._last_cmd_rad[i]
-            else:
-                val = mapping.get(name).apply(raw)
+            val = mapping.get(name).apply(values[key])
+            if not math.isfinite(val):
+                raise ValueError(f"{key}: non-finite mapped target")
 
             # ③ 软限位
             val, clamped = self.limits.clamp(name, val)
@@ -839,7 +893,7 @@ class ArmH723Follower(Robot):
             cap = None
             if isinstance(rel_cap, dict):
                 cap = rel_cap.get(name)
-            elif isinstance(rel_cap, float):
+            elif rel_cap is not None:
                 cap = rel_cap
             if cap is not None and self._has_obs:
                 cur = self._last_obs_pos_rad[i]
@@ -849,6 +903,11 @@ class ArmH723Follower(Robot):
                 elif val > hi:
                     val = hi
 
+            # Relative and absolute limits must both hold; do not silently
+            # let the relative clamp undo the absolute clamp.
+            checked, outside = self.limits.clamp(name,val)
+            if outside or not math.isfinite(val):
+                raise ValueError(f"{name}: incompatible relative and absolute limits")
             targets_rad.append(val)
 
         # ★★ 跟差告警（采集时最有用的实时提示）
@@ -894,22 +953,12 @@ class ArmH723Follower(Robot):
         #   2026-10-09 起车端把该字节当【int8 百分比】读。若还发 0/1，
         #   车端会把 1 理解成 1%（张开 0.01 N·m）⇒ 夹爪纹丝不动。线上刻度必须统一。
         if self.has_gripper:
-            gkey = pos_key(GRIPPER_NAME)
+            want = values[pos_key(GRIPPER_NAME)]
             if self.config.gripper_control == "torque":
-                want = float(action[gkey]) if gkey in action else 0.0
-                if math.isnan(want) or math.isinf(want):
-                    want = 0.0
-                want = max(-1.0, min(1.0, want))
                 gripper_cmd = int(round(want * GRIPPER_TORQUE_SCALE))
-            elif gkey in action:
-                want = float(action[gkey])
-                # want ≥ 阈值 ⇒ 判【闭合】⇒ 线上负值（车端"负 = 闭合方向"）
+            else:
                 gripper_cmd = (-self._binary_level if want >= self.config.gripper_close_above
                                else self._binary_level)
-            else:
-                # 缺键：扭矩模式发 0（零状态）；二值模式沿用观测到的状态
-                gripper_cmd = (0 if self.config.gripper_control == "torque"
-                               else gripper_mode_to_wire(self._last_obs_gripper, self._binary_level))
         else:
             gripper_cmd = gripper_mode_to_wire(self._last_obs_gripper, self._binary_level)
 
@@ -1077,6 +1126,9 @@ class ArmH723Follower(Robot):
             logger.warning("%s 回巢：映射 a≈0 无法反解（%s）⇒ 放弃回巢", self, "、".join(bad))
             return _finish("mapping_not_invertible")
 
+        if self.has_gripper and (self.config.home_gripper == "free" or
+                                 (self.config.home_gripper == "hold" and not self._has_cmd)):
+            return _finish("review_gripper_policy_unresolved")
         gval = self._home_gripper_value()
         step_deg = float(self.config.home_speed_deg_s) / float(self.config.home_fps)
         period = 1.0 / float(self.config.home_fps)
