@@ -361,22 +361,38 @@ check("D4b 显式 release=True：disconnect 发 0x62=0（交还人手自由拖�
       len(en5b) >= 2 and en5b[0] == b"\x01" and en5b[-1] == b"\x00",
       "0x62 序列 %s" % [d.hex() for d in en5b])
 
-# ---- D5 从臂 disconnect：补发「目标 = 当前位置」 ----
-FEEDERS["FAKE_FOLLOWER_D5"] = one_shot(follower_frame())
-fb5 = ArmH723Follower(ArmH723FollowerConfig(port="FAKE_FOLLOWER_D5", connect_timeout_s=1.0))
-fb5.connect()
-time.sleep(0.02)
-obs5 = fb5.get_observation()
-ser5b = fb5.link._ser  # type: ignore[union-attr]
-fb5.disconnect()
-tg = [d for n, d in frames_written(ser5b) if n == F.ID_FOLLOWER_TARGET]
-if tg:
-    vals = struct.unpack("<6i", tg[-1][:24])
-    want = [int(round(obs5[f"joint_{i}.pos"] * 10000)) for i in range(1, 7)]
-    check("D5 从臂 disconnect：补发「目标 = 当前位置」", list(vals) == want,
-          "帧 %s / 期望 %s" % (list(vals), want))
-else:
-    check("D5 从臂 disconnect：补发「目标 = 当前位置」", False, "一帧都没发")
+# ---- D5-D7: graceful close vs lost communication ----
+for mode, grip_action, expected in (("binary", 1.0, -40), ("torque", -0.6, -60)):
+    port = "FAKE_FOLLOWER_CLOSE_" + mode
+    FEEDERS[port] = one_shot(follower_frame(grip=1))
+    fb5 = ArmH723Follower(ArmH723FollowerConfig(port=port, connect_timeout_s=1.0,
+                                                use_gripper=True, gripper_control=mode))
+    fb5.connect()
+    obs5 = fb5.get_observation()
+    fb5.send_action({**{f"joint_{i}.pos": 0.2 for i in range(1,7)}, "gripper.pos": grip_action})
+    ser = fb5.link._ser
+    before = len(frames_written(ser))
+    fb5.disconnect()
+    tg = [d for n,d in frames_written(ser)[before:] if n == F.ID_FOLLOWER_TARGET]
+    want = [int(round(obs5[f"joint_{i}.pos"]*10000)) for i in range(1,7)]
+    check("D5 fresh close preserves signed effort " + mode,
+          len(tg)==1 and list(struct.unpack("<6i",tg[0][:24]))==want
+          and struct.unpack("b",tg[0][24:25])[0]==expected, str(tg))
+
+for case in ("stale", "no_command"):
+    port = "FAKE_FOLLOWER_CLOSE_" + case
+    FEEDERS[port] = one_shot(follower_frame())
+    fb5 = ArmH723Follower(ArmH723FollowerConfig(port=port, connect_timeout_s=1.0))
+    fb5.connect()
+    fb5.get_observation()
+    if case == "stale":
+        fb5.send_action({f"joint_{i}.pos": 0.2 for i in range(1,7)})
+        fb5.last_frame_mono -= fb5.config.max_stale_s + 1
+    ser = fb5.link._ser
+    before = len(frames_written(ser))
+    fb5.disconnect()
+    check("D6/D7 no synthesized target on close: " + case,
+          len(frames_written(ser))==before, "")
 
 # ==========================================================================================
 # 修复 3：不接相机时不能把 cv2 拉进来
