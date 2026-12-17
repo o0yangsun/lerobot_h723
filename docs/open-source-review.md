@@ -15,3 +15,5 @@ Status: preliminary static review; tests were not rerun by the reviewer.
 Historical test results and hardware conditions are documented in TOOLS_GUIDE.md. The CLI self-test is not a substitute for a real LeRobot integration test.
 
 No runtime safety changes are proposed in this documentation-only review.
+
+Update: the maintainer confirmed ownership and authorized Apache-2.0. The branch now includes a license and hardware-free CI; CI results remain pending.
