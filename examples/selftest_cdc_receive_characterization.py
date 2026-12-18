@@ -907,7 +907,7 @@ static int read_fail_idx=-1;
 static uint8_t s_stall_ep[STS3215_NUM], s_stalled[STS3215_NUM];
 static float s_stall_ref_deg[STS3215_NUM], s_stall_tgt_deg[STS3215_NUM];
 static uint32_t s_stall_ref_ms[STS3215_NUM], s_stall_ms[STS3215_NUM];
-static void usb_pc_arm_hold_now_prototype(void);
+static void usb_pc_handle_rx(void);
 uint8_t usb_pc_arm_hold_now(void);
 static int16_t sts3215_consist_err(uint8_t i) { (void)i; return 0; }
 static int sts3215_get_deg(uint8_t i, float *out) {
