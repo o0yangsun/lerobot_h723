@@ -534,7 +534,7 @@ class SerialLink:
       · 有独立收线程才能提供"这一帧多旧"的判断，从而做失联检测。
     """
 
-    def __init__(self, port: str, baudrate: int = 115200, name: str = "link") -> None:
+    def __init__(self, port: str, baudrate: int = 115200, name: str = "link", *, rx_gap_timeout_s: float | None = None) -> None:
         try:
             import serial  # pyserial
         except ImportError as e:  # pragma: no cover
@@ -543,6 +543,9 @@ class SerialLink:
         self.port = port
         self.baudrate = baudrate
         self.name = name
+        if rx_gap_timeout_s is not None and (not math.isfinite(rx_gap_timeout_s) or rx_gap_timeout_s <= 0):
+            raise ValueError("rx_gap_timeout_s must be finite and positive")
+        self._rx_gap_timeout_s = rx_gap_timeout_s
 
         # timeout 要小：收线程每轮最多阻塞这么久，才能及时响应 stop
         #
@@ -583,8 +586,14 @@ class SerialLink:
         self.rx_frames = 0
         self.tx_bytes = 0
 
+        self._reader_started_at = time.perf_counter()
         self._thread = threading.Thread(target=self._rx_loop, name=f"{name}-rx", daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._invalidate("RX thread startup failed")
+            self._ser.close()
+            raise
 
     # ---------------- 收 ----------------
     def _invalidate(self, reason: str | None = None) -> None:
@@ -602,17 +611,25 @@ class SerialLink:
             return self._fault_reason
 
     def _rx_loop(self) -> None:
+        previous = self._reader_started_at
         while not self._stop.is_set():
             try:
+                if self._rx_gap_timeout_s is not None and time.perf_counter()-previous >= self._rx_gap_timeout_s:
+                    raise OSError("reader progress gap; buffered feedback age unknown")
                 if not self._ser.is_open:
                     raise OSError("serial port closed")
                 waiting = self._ser.in_waiting
                 chunk = self._ser.read(min(waiting, 4096) if waiting > 0 else 1)
                 # Host read completion time, NOT actual USB/sensor arrival time.
                 now = time.perf_counter()
+                if self._rx_gap_timeout_s is not None and now-previous >= self._rx_gap_timeout_s:
+                    raise OSError("reader progress gap; buffered feedback age unknown")
+                previous = now
                 if not chunk:
                     continue
                 frames = self.parser.feed(chunk)
+                if self._rx_gap_timeout_s is not None and time.perf_counter()-now >= self._rx_gap_timeout_s:
+                    raise OSError("parser progress gap; buffered feedback age unknown")
                 with self._lock:
                     if self._stop.is_set():
                         break
