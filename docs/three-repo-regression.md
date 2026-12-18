@@ -260,3 +260,44 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 DTR 是 USB CDC 接收会话边界，不是急停或安全停机命令。车辆端按既定语义保持最后有效目标；主臂端 200 ms timeout 停止后续目标写入，但不等同于主动将目标改为当前位置。若未来希望“断流后立即原位保持”，必须单独评审是否在 DTR close/reset 时触发 0x63、车辆端是否采用不同策略，以及超时阈值；本轮不擅自改变这两端既有语义。
 
 补充验证（leader review commit 0ff4d64）：生产 stream harness 在 DTR close/open 后明确断言最后有效目标仍保留、usb_pc_target_flag 仍为 1，且没有隐式产生 0x63 HOLD 请求（usb_pc_hold_req 仍为 0）。该测试通过：[Leader wire review 50295953557](https://github.com/o0yangsun/UserController/actions/runs/50295953557)。这证明 DTR 只重置接收会话，不会替代既有 200 ms stale-target gate 或显式 HOLD 命令。
+
+## 14. 2026-12-18 车辆 Topic→DMmotor 保持链路与主臂 200ms/HOLD 行为验证
+
+本轮只增加 Host 回归夹具和审查记录，未修改车辆固件或主臂固件生产源文件。测试基线：Python lerobot_h723 review/latest-protocol 为 a01513684b7f8444df1fab5fa253127d8d4f32d7（main ahead 205）；车辆 Engineering_Robot_H723_ 为 d7484926df6c74e4757c4031ce8a5aec50d1ce85（vla ahead 51）；主臂 UserController 为 0ff4d64f66dc04091df65ef1c0ce684f574edcee（vla ahead 47）。
+
+### 车辆端：生产解包到 DMmotor PC 控制分支
+
+新增 examples/selftest_cdc_receive_characterization.py::test_vehicle_downstream_hold，从车辆生产源码提取并执行：
+- UnpackPCData()、uppack_pc_cmd_arm_data()：解析真实 0x21 帧并写入最后有效 receive_pc_cmd_arm_msg_data。
+- transmission_topic_pub_push() 与 DMmotor_topic_sub_pull()：沿生产 Topic wrapper 的真实调用和数据结构传递命令。
+- DMmotorTask 的 PC_based_Controller 分支：六路 joint_pos 按生产代码乘 57.3 转换为角度，调用六个 DMcontrol_motor 接口，并传递夹爪力矩和 process state。
+
+验证结果：
+- 六路角度、夹爪力矩与 process state 从有效 0x21 帧正确到达 DMmotor 控制分支。
+- 执行生产 pc_rx_stream_reset() 后，清空下游订阅缓存，再重新发布/订阅，最后有效命令仍被保持。
+- 校验错误的新帧不会覆盖最后有效命令；后续有效新帧可以替换目标。
+- Host 日志：vehicle: production UnpackPCData -> Topic pub/sub -> DMmotorTask PC branch retains last target across parser/DTR reset and updates on fresh frame PASS。
+
+边界：Host 测试中的 pub_push_msg/sub_get_msg 与 DMcontrol_motor_1..7 是模拟桩；执行的是生产 wrapper 和生产 PC 控制分支，不是实际 FreeRTOS Topic 实现、CAN 总线或电机运动。它证明消息内容/保持语义，不证明 RTOS 并发和物理执行时序。
+
+### 主臂端：生产 200ms stale gate 与显式 0x63 HOLD
+
+新增同一 Host characterization 脚本中的 test_leader_timeout_hold，提取并执行生产 usb_pc_check_ok()、usb_pc_handle_rx()、usb_pc_service()、usb_pc_arm_write_apply()、usb_pc_arm_hold_now() 和 stall_round_end()；同时检查 AlgorithmTask 中 usb_pc_service() 先于 usb_pc_arm_write_apply() 的调用顺序。
+
+验证结果：
+- 真实 0x61 帧经生产 parser 更新目标角、有效标志和帧首时间戳。
+- 最后目标年龄恰好 200ms 时，生产代码的严格 > 超时条件尚未过期，目标写入仍可执行。
+- 年龄达到 201ms 时，service 结束当前 stall round，write_apply 拒绝继续发新目标；usb_pc_target_flag 和最后目标仍保留，usb_pc_hold_req 不会被自动置位，usb_pc_arm_hold_now() 不会被调用，也没有当前位置写入。
+- 真实 0x63 帧先置 HOLD 请求；由 service 消费后，生产 HOLD 函数逐路读取当前位置并写入当前位置，清除目标有效标志与时间戳。随后 write_apply 不会重新应用旧目标。
+- 另测一条舵机读数失败：HOLD 跳过该路，不会盲写，但仍撤销旧目标有效标志。
+- Host 日志：leader: production 0x61 parser -> 200ms service/write gate -> explicit 0x63 HOLD current-position writes PASS。
+
+边界：HAL tick 与 STS3215 读写由 Host stub 提供；测试验证生产分支与函数调用，不代表真实舵机总线已经把当前位置写入并停止机械运动。200ms 是当前代码默认值，不是重新批准的部署安全阈值。
+
+### CI 与阶段结论
+
+- 三仓库联合 Push：[50304813218](https://github.com/o0yangsun/lerobot_h723/actions/runs/50304813218) success。
+- 三仓库联合 PR：[50304820389](https://github.com/o0yangsun/lerobot_h723/actions/runs/50304820389) success。
+- Hardware-free Push [50304813235](https://github.com/o0yangsun/lerobot_h723/actions/runs/50304813235) 与 PR [50304820557](https://github.com/o0yangsun/lerobot_h723/actions/runs/50304820557)：selftests/package 已通过；upstream-smoke 为 advisory，记录时仍在运行。
+
+结论：两项此前缺少的 Host 覆盖现已补齐：车辆端最后有效命令从生产解包经 Topic wrapper 到 DMmotor PC 分支仍保持；主臂端明确区分“200ms 后不再发新目标”和“0x63 写当前位置”的真实代码路径。仍未执行实际 FreeRTOS Topic 并发、CAN/STS 总线、USB 拔插、机械运动或急停测试；未烧录、未合并，PR #2 继续保持 Draft。
