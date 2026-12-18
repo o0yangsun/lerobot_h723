@@ -318,6 +318,42 @@ def test_vehicle_queue_and_stream(root):
     assert abs(target()[0] - (-7.6543)) < 1e-6
     print("vehicle: actual CDC DTR -> queue -> production parser discards queued stale target and partial frame; fresh target accepted")
 
+    # Sweep every possible cut in a 0x21 frame. The parser must forget any
+    # prefix across DTR close/open, and an orphaned suffix must not update target.
+    for cut in range(1, len(frame_b)):
+        lib.test_init()
+        lib.test_set_target(99.0)
+        assert lib.test_control(0x0001) == 0
+        lib.test_drain()
+        assert lib.test_epoch() == 2
+        inject(frame_a, 70)
+        lib.test_drain()
+        assert abs(target()[0] - 1.2345) < 1e-6
+
+        inject(frame_b[:cut], 71)
+        lib.test_drain()
+        assert lib.test_control(0x0000) == 0
+        lib.test_drain()
+        assert lib.test_epoch() == 3
+        assert abs(target()[0] - 1.2345) < 1e-6
+
+        assert lib.test_control(0x0001) == 0
+        lib.test_drain()
+        assert lib.test_epoch() == 4
+        inject(frame_b[cut:], 72)
+        lib.test_drain()
+        assert abs(target()[0] - 1.2345) < 1e-6
+
+        # A SOF embedded in an orphaned suffix must not contaminate the next
+        # frame either; a second boundary clears it before the fresh full frame.
+        assert lib.test_control(0x0000) == 0
+        lib.test_drain()
+        assert lib.test_control(0x0001) == 0
+        lib.test_drain()
+        inject(frame_b, 73)
+        lib.test_drain()
+        assert abs(target()[0] - (-7.6543)) < 1e-6
+    print(f"vehicle: DTR reset across all {len(frame_b) - 1} partial-frame split boundaries PASS")
 
 
 def c_array(data):
