@@ -21,3 +21,13 @@ In USER/Task/Transmission/transmission_task.c, USB_CMD_CHASSIS_DATA_LEN is 12, b
 ## Verification scope
 
 Host-only tests use strict C11 warnings and UBSan. TX test exercises 1000 busy/completion cycles per firmware and quarantine, invalid lengths, stale completion and token exhaustion. Candidate test exercises five IDs, signed integer extremes, 121 corrupt/truncated/out-of-range effort cases per firmware, unknown ID and legacy length. These are model tests, not hardware traces or a replacement of the production parsers. Candidate decode is not yet composed with the actual RX lease commit; multiple frames per event and frames spanning events require a reviewed arrival-age/commit contract. See the actual CI logs before asserting success.
+
+
+## Actual CI evidence
+
+- Vehicle 02c115f5d87a0d773b5f610f8bda401dbaf3918c: [host CI](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50239451344), job 154948261072, passed.
+- Leader 05ff06e623f7523fb7cdd74c5f8929e9168c3fb8: [host CI](https://github.com/o0yangsun/UserController/actions/runs/50239469818), job 154948319318, passed.
+
+Both logged delayed-read overwrite reproduced; 1000 busy/completion cycles plus quarantine/token bounds PASS; five message IDs, signed bounds and 121 corrupt/truncated/effort cases PASS. These are identical common tests on both repositories, not 2000 distinct scenarios.
+
+Python joint CI pins were updated at 5bd7aa06b71399300802b211d33edaca6b5712e8. In addition to prior actual parser tests, the new workflow runs both firmware ownership and pure decoder suites, and compares pure candidate fields for 256 Python-generated target frames to exact encoded integers and original C receiver outputs. [Joint CI](https://github.com/o0yangsun/lerobot_h723/actions/runs/50239722834) was queued at initial inspection; check terminal result. The old pinned joint results remain historical evidence.
