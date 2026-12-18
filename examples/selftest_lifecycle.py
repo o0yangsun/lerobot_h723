@@ -84,5 +84,54 @@ d.send_action({f"joint_{i}.pos":.1 for i in range(1,7)})
 d.disconnect();d.connect()
 check(not d._has_obs and not d._has_cmd and d.last_frame_mono==0,"new follower session resets flags")
 d.disconnect()
+# Old preview work may finish after disconnect; it must not publish an
+# old image or erase a replacement hook. Fake cv2 encodes fixture bytes.
+import sys,threading,tempfile,types,os
+from pathlib import Path
+from lerobot_arm_h723 import status
+old_cv=sys.modules.get("cv2")
+old_path=status._pv_path
+old_state=status.STATE_FILE
+class Img:
+    shape=(1,1,3)
+    def __init__(self,b): self.b=b
+    def tobytes(self): return self.b
+sys.modules["cv2"]=types.SimpleNamespace(IMWRITE_JPEG_QUALITY=1,
+                                         imencode=lambda ext,img,params:(True,img))
+entered=threading.Event();release=threading.Event()
+def old_hook():
+    entered.set()
+    assert release.wait(2)
+    return Img(b"old")
+def new_hook(): return Img(b"new")
+def wait(fn):
+    until=time.monotonic()+1
+    while time.monotonic()<until:
+        if fn(): return True
+        time.sleep(.005)
+    return False
+with tempfile.TemporaryDirectory() as folder:
+    p=Path(folder)/"preview.jpg"
+    status._pv_path=lambda name:str(p)
+    status.STATE_FILE=str(Path(folder)/"status.json")
+    status.set_preview("front",old_hook);status.start_preview(interval_s=.01)
+    assert entered.wait(1)
+    status.remove_preview("front",old_hook)
+    status.set_preview("front",new_hook)
+    status.remove_preview("front",old_hook)
+    release.set()
+    check(wait(lambda:p.exists() and p.read_bytes()==b"new"),"replacement preview published")
+    status.remove_preview("front",new_hook)
+    check(wait(lambda:not status._preview_workers) and not p.exists(),"preview worker removed without stale image")
+    # Device-owned hook removal does not affect another owner's replacement.
+    d=follower();d._preview_bindings["front"]=old_hook
+    status.set_preview("front",new_hook)
+    d.disconnect()
+    check(status._preview_hooks.get("front") is new_hook,"cleanup preserves unrelated replacement hook")
+    status.remove_preview("front",new_hook)
+status._pv_path=old_path
+status.STATE_FILE=old_state
+if old_cv is None: sys.modules.pop("cv2",None)
+else: sys.modules["cv2"]=old_cv
 print(f"lifecycle: {checks} checks passed; failures={errors}")
 assert not errors,errors
