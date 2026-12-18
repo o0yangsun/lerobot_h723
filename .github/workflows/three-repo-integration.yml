@@ -56,3 +56,6 @@ jobs:
       - name: Run cross-language integration
         working-directory: python
         run: python examples/selftest_three_repo_integration.py ../vehicle ../leader
+      - name: Characterize actual USB CDC receive path
+        working-directory: python
+        run: python examples/selftest_cdc_receive_characterization.py ../vehicle ../leader
