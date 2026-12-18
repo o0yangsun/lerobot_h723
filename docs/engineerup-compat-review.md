@@ -27,3 +27,16 @@ review/shared_source_boundary.py is a standalone candidate classifier. Its exclu
 ## CI environment issue
 
 Previous PR run 50243757014 failed before protocol tests, at EnginerrUp checkout cleanup: missing URL for submodule src/rm_driver/Livox-SDK2. The public repository is readable and the pinned commit fetched correctly; cleanup recursively enumerated malformed submodule metadata. Python independent CI 50243757057 passed all three jobs. Workflow change 42daa52a35ea01a0afba5ce2e30565abeeb299c6 uses explicit git fetch without recursion, detached exact revision, sparse communication path and HEAD verification. No EnginerrUp change. Consult actual new CI results before asserting test completion.
+
+
+## Verified result
+
+PR run 50274465483, job 155064765120, completed successfully at the checkout-fix revision 42daa52a35ea01a0afba5ce2e30565abeeb299c6. [Actual CI](https://github.com/o0yangsun/lerobot_h723/actions/runs/50274465483). Logs:
+- actual EnginerrUp callback + encoder: 256 wire vectors PASS
+- actual EnginerrUp decoder: 51 accepted; 59 struct.error reproduced; LeRobot both PASS
+- shared source boundary: explicit profile, wrong source/epoch, replay/age, invalid length PASS
+- actual firmware C: 32 navigation + 32 keyboard PASS; 32 voice vw mismatches reproduced
+- actual firmware C negative navigation signed shift: UBSan reproduced
+- EnginerrUp shared-endpoint compatibility review: PASS (known incompatibilities reproduced, not fixed)
+
+No full ROS build or hardware acceptance was performed. The next candidate should test corrected pure signed decoding and voice offsets, and explicit feedback format adaptation without discarding extended feedback for VLA. Legacy gripper conversion and actual source arbitration require separately approved semantics.
