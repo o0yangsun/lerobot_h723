@@ -76,7 +76,7 @@ g=Boundary(10)
 def route(packet,**kw):
     args=dict(epoch=1,source="ros",seq=0,received=1,now=1,fresh=True);args.update(kw)
     return g.route(packet,**args)
-assert route(same) is None
+assert route(same,received=0,now=0) is None
 assert not g.grant(1,"ros","engineer_legacy",0,approved=False,transition_verified=True)
 assert g.grant(1,"ros","engineer_legacy",0,approved=True,transition_verified=True)
 assert not g.grant(2,"vla","vla",0,approved=True,transition_verified=True)
