@@ -5,7 +5,7 @@ Source blobs inspected:
 - Engineering_Robot_H723_/vla USER/Task/Transmission/transmission_task.c: 37df2c7e3583be4f832f18a83112b8aa940d9253
 - Python frame.py: 2e7fb637a84d3cd7ccc6213fee56ce4708918940
 
-Current payload lengths: leader 0x60/0x61 29, enable/hold 1, beep 3; follower 0x20 59, 0x21 27. Python retains legacy 25/51 compatibility. These are static source comparisons, not execution of the embedded parsers.
+Current payload lengths: leader 0x60/0x61 29, enable/hold 1, beep 3; follower 0x20 59, 0x21 27. Python retains legacy 25/51 compatibility. This initial section records static source comparisons; the later sections record execution of extracted firmware functions.
 
 Independent watchdog review: https://github.com/o0yangsun/Engineering_Robot_H723_/pull/1
 Host CI: https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50153580206
@@ -40,7 +40,7 @@ Current vehicle target-frame limits in rad (DMmotor_task.h): J1 [-2.4,2.4], J2 [
 
 Use examples/preflight_pair.py with the same teleoperate config options to validate the pair without connecting devices. It uses the upstream configuration parser; it is not automatically invoked by unmodified lerobot-teleoperate or lerobot-record. Matching modes and binary threshold must be explicit. The earlier explicit import smoke test is separate from CLI discovery and preflight.
 
-Python now rejects a missing explicit affine file and incomplete first joint action, reuses subsequent cached targets in follower coordinates without double mapping, and invalidates observation/command validity on new connections. Graceful follower disconnect now preserves the last sent signed gripper command and synthesizes a position hold only with a fresh decoded observation and a command sent in the same session. Established-session stale-feedback behavior and physical limits remain unchanged.
+The current review runtime rejects incomplete or nonfinite actions and requires explicit complete affine file calibration. Both device classes latch detected feedback faults; default follower disconnect leaves the command unchanged, and explicit hold_position=True requires fresh feedback and a valid session command. Session-local data is reset on reconnect. See safety.md for compatibility restrictions, including temporarily blocked legacy live tools and coupled homing. The physical limits and original firmware behavior remain unchanged.
 
 Before motor integration:
 - Owner confirmed the vehicle keeps the last accepted complete command during link loss, including gripper effort. Validate that behavior with representative payloads; it is not an emergency stop. Recovery authorization and target-transition policy remain unapproved.
@@ -61,3 +61,20 @@ Both Debug and Release matrix jobs passed at the firmware revisions listed above
 | RAM_D1 | 250824 B (76.55%) | 95768 B (29.23%) |
 
 Release memory values were read from the successful jobs on vehicle revision aabcf95a7243e3e31e06410c9ef6d59120f8e1b9 ([log](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50168403902)) and leader revision d9cc0dc70b5a4d55053c496f3e84c30fd2296dd4 ([log](https://github.com/o0yangsun/UserController/actions/runs/50168385742)). The vehicle subsequently added Easy Button license/provenance documents and passed both builds again. These figures do not measure runtime memory headroom. No firmware binary was distributed or flashed.
+
+
+## Pinned three-repository host integration / 三仓库联合测试
+
+New workflow: [.github/workflows/three-repo-integration.yml](../.github/workflows/three-repo-integration.yml). It checks out both public firmware repositories at fixed commits, verifies their exact SHAs and runs their existing host regressions plus [selftest_three_repo_integration.py](../examples/selftest_three_repo_integration.py).
+
+| Component | Review revision | Evidence |
+| --- | --- | --- |
+| Vehicle | 5534bc32bf1140a973dfd74cb620c6596e2d196b | [host](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50169218783), [Debug/Release](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50169218804) |
+| Leader | 235bc7abad1b93dd4d0e9972b5727ac2b3ad24b1 | [host](https://github.com/o0yangsun/UserController/actions/runs/50169222907), [Debug/Release](https://github.com/o0yangsun/UserController/actions/runs/50169222886) |
+| Python | 2d1650ce66b6e6601fdc86e54166cf1f8829111f | [first joint CI](https://github.com/o0yangsun/lerobot_h723/actions/runs/50237431513) |
+
+First joint CI passed on Ubuntu 24.04, host GCC 13.3.0, strict warnings and UBSan. The PR runner tests GitHub's synthetic merge checkout, not a published merge. 128 vehicle and 128 leader C-generated reports decoded in Python; 128 vehicle and 128 leader Python-generated targets decoded by the actual C receivers through the isolated stream adapters. Five binary/torque mode scenarios use actual Python device methods between the C report and receiver functions, including reverse leader targets, stale leader rejection, retained vehicle frame, timeout, old generation, cached event and checksum rejection. All positions and efforts in the script are test fixtures. The C extraction uses hardware stubs and host little-endian floating point, not production scheduling or a motor simulation.
+
+Follow-up test at 30ac4070e669a9937e7fc0038dbb94d0632b60cf checks a distinct fresh replacement packet and composes the offline Python authority model with the isolated C watchdog adapter. The generation, timestamps and approval/transition evidence are synthetic trusted inputs, not implemented wire-level authority. Consult the actual CI result before claiming success. Host gate and C watchdog time windows are independent fixture values. No live integration, source authentication, sensor freshness proof, physical rearm policy, task/ISR synchronization, or actual motor behavior is established. Original single-slot CDC overwrite remains reproduced by the pinned host regressions.
+
+Previous full Python lifecycle CI at 74c0d61b85b00e2fbb993ccb54e38a4d0bacbd6f passed all jobs ([CI](https://github.com/o0yangsun/lerobot_h723/actions/runs/50230459063)). Latest joint and Python evidence must be checked separately; passing one is not a substitute for the other.
