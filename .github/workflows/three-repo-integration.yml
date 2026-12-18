@@ -16,13 +16,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: o0yangsun/Engineering_Robot_H723_
-          ref: 5752bfb3c5aef1bb400ff7eab5bd0163f36ed786
+          ref: 12cff358a2ef9f5a2885f895806a86bfcdabfffb
           path: vehicle
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: o0yangsun/UserController
-          ref: 99b136545632da3f9cf8de54bc964257a46ae611
+          ref: f174eee26208a2ef2e09fa1edd89552a4b874ffa
           path: leader
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -53,6 +53,12 @@ jobs:
             /tmp/rx-pipeline
           done
           python vehicle/review/watchdog/test_legacy_chassis_evidence.py
+      - name: Stress actual CDC SPSC queues
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -pthread -I vehicle/USB_DEVICE/App vehicle/review/watchdog/test_cdc_queue_concurrency.c -o /tmp/cdc-queue-vehicle
+          /tmp/cdc-queue-vehicle
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -pthread -I leader/USB_DEVICE/App leader/review/wire/test_cdc_queue_concurrency.c -o /tmp/cdc-queue-leader
+          /tmp/cdc-queue-leader
       - name: Run cross-language integration
         working-directory: python
         run: python examples/selftest_three_repo_integration.py ../vehicle ../leader

@@ -11,8 +11,8 @@ import subprocess
 import sys
 import tempfile
 
-VEHICLE_SHA = "5752bfb3c5aef1bb400ff7eab5bd0163f36ed786"
-LEADER_SHA = "99b136545632da3f9cf8de54bc964257a46ae611"
+VEHICLE_SHA = "12cff358a2ef9f5a2885f895806a86bfcdabfffb"
+LEADER_SHA = "f174eee26208a2ef2e09fa1edd89552a4b874ffa"
 vehicle, leader = map(Path, sys.argv[1:3])
 
 
@@ -253,6 +253,152 @@ def test_vehicle_queue_and_stream(root):
     print("vehicle: USB reset flushes partial old frame; fresh complete frame is accepted")
 
 
+
+def c_array(data):
+    return "{" + ",".join(str(x) for x in data) + "}"
+
+
+def test_vehicle_queue_watchdog(root):
+    """Bridge actual CDC callback/queue metadata into the isolated watchdog model."""
+    usb = (vehicle / "USB_DEVICE/App/usbd_cdc_if.c").read_text()
+    callback = extract(
+        usb, "static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)"
+    )
+    frame_a = make_vehicle_frame((12345, -23456, 30000, -40000, 50000, -60000))
+    frame_b = make_vehicle_frame((-76543, 65432, -54321, 43210, -32109, 21098))
+
+    preamble = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "usb_cdc_rx_queue.h"
+#include "pc_rx_review.h"
+#define APP_RX_DATA_SIZE 2048u
+#define USBD_OK 0
+typedef struct { uint32_t unused; } USBD_HandleTypeDef;
+static USBD_HandleTypeDef hUsbDeviceHS;
+static uint8_t UserRxBufferHS[APP_RX_DATA_SIZE];
+static uint32_t fake_tick;
+static uint8_t USBD_CDC_SetRxBuffer(USBD_HandleTypeDef *h, uint8_t *p) {
+    (void)h; (void)p; return USBD_OK;
+}
+static uint8_t USBD_CDC_ReceivePacket(USBD_HandleTypeDef *h) {
+    (void)h; return USBD_OK;
+}
+uint32_t HAL_GetTick(void) { return fake_tick; }
+static usb_cdc_rx_queue_t s_usb_cdc_rx_queue;
+static volatile uint8_t s_usb_cdc_rx_queue_ready;
+static pc_rx_review review;
+static uint32_t active_epoch;
+static unsigned accepted;
+static uint8_t accepted_bytes[33];
+static void sink(const uint8_t *p, size_t n) {
+    assert(n == sizeof accepted_bytes);
+    memcpy(accepted_bytes, p, n);
+    ++accepted;
+}
+static void test_init(void) {
+    usb_cdc_rx_init(&s_usb_cdc_rx_queue);
+    s_usb_cdc_rx_queue_ready = 1u;
+    active_epoch = 1u;
+    accepted = 0u;
+    memset(accepted_bytes, 0, sizeof accepted_bytes);
+    pc_rx_init(&review, 200u);
+    pc_rx_rearm(&review, active_epoch);
+}
+static void inject(const uint8_t *p, uint32_t len, uint32_t tick) {
+    fake_tick = tick;
+    (void)CDC_Receive_HS((uint8_t *)p, &len);
+}
+static void drain_events(void) {
+    uint32_t epoch = 0u;
+    const bool fault = usb_cdc_rx_take_fault_task(&s_usb_cdc_rx_queue, &epoch);
+    if (fault) {
+        pc_rx_disconnect(&review);
+        active_epoch = epoch;
+        return;
+    }
+    assert(epoch == active_epoch);
+    usb_cdc_rx_event_t event;
+    while (usb_cdc_rx_pop_task(&s_usb_cdc_rx_queue, &event)) {
+        assert(event.epoch == active_epoch);
+        pc_rx_feed(&review, event.tick_ms, event.epoch, true,
+                   event.data, event.len, sink);
+    }
+}
+static bool held_is(const uint8_t expected[33]) {
+    uint8_t held[33];
+    return pc_rx_held(&review, held) &&
+           memcmp(held, expected, sizeof held) == 0;
+}
+"""
+    body = f"""
+static const uint8_t frame_a[] = {c_array(frame_a)};
+static const uint8_t frame_b[] = {c_array(frame_b)};
+void run_test(void) {{
+    const uint8_t junk = 0xA5u;
+    uint8_t bad[sizeof frame_a];
+
+    test_init();
+    inject(frame_a, sizeof frame_a, 10u);
+    drain_events();
+    assert(accepted == 1u && review.guard.state == WD_ACTIVE);
+    assert(review.guard.last == 10u && held_is(frame_a));
+
+    /* A checksum-invalid packet must not replace or refresh the last valid command. */
+    memcpy(bad, frame_a, sizeof bad);
+    bad[sizeof bad - 1u] ^= 0x80u;
+    inject(bad, sizeof bad, 100u);
+    drain_events();
+    assert(accepted == 1u && review.guard.last == 10u && held_is(frame_a));
+    pc_rx_poll(&review, 210u);
+    assert(review.guard.state == WD_TIMEOUT && !review.guard.armed);
+    assert(held_is(frame_a));
+
+    /* Once timed out, a queued target cannot silently reactivate the old session. */
+    inject(frame_b, sizeof frame_b, 211u);
+    drain_events();
+    assert(accepted == 1u && review.guard.state == WD_TIMEOUT);
+    assert(held_is(frame_a));
+
+    /* Actual CDC queue overflow flushes packets and advances its transport epoch. */
+    for (unsigned i = 0u; i < USB_CDC_RX_QUEUE_DEPTH - 1u; ++i)
+        inject(&junk, 1u, 220u + i);
+    inject(&junk, 1u, 300u);
+    drain_events();
+    assert(active_epoch == 2u && !review.guard.armed && held_is(frame_a));
+
+    /* Explicit model rearm is required; an old-epoch target is rejected. */
+    pc_rx_rearm(&review, active_epoch);
+    pc_rx_feed(&review, 301u, 1u, true, frame_b, sizeof frame_b, sink);
+    assert(accepted == 1u && review.guard.state == WD_WAIT && held_is(frame_a));
+
+    inject(frame_b, sizeof frame_b, 302u);
+    drain_events();
+    assert(accepted == 2u && review.guard.state == WD_ACTIVE);
+    assert(review.guard.last == 302u && held_is(frame_b));
+
+    /* A caller-marked cache replay cannot refresh the active watchdog. */
+    pc_rx_feed(&review, 303u, 2u, false, frame_a, sizeof frame_a, sink);
+    assert(accepted == 2u && review.guard.last == 302u && held_is(frame_b));
+    pc_rx_poll(&review, 502u);
+    assert(review.guard.state == WD_TIMEOUT && held_is(frame_b));
+
+    puts("actual CDC queue -> offline watchdog: invalid no-refresh, retained payload, overflow epoch fencing, explicit rearm PASS");
+}}
+"""
+    lib = compile_shared(
+        root, "vehicle_queue_watchdog",
+        preamble + "\n" + callback + "\n" + body,
+        [vehicle / "USB_DEVICE/App", vehicle / "review/watchdog"],
+    )
+    lib.run_test.argtypes = []
+    lib.run_test()
+
+
 def main():
     checked_head(vehicle, VEHICLE_SHA)
     checked_head(leader, LEADER_SHA)
@@ -260,6 +406,7 @@ def main():
         root = Path(tmp)
         test_leader_queue(root)
         test_vehicle_queue_and_stream(root)
+        test_vehicle_queue_watchdog(root)
     print("CDC receive characterization complete: both firmware review branches preserve CDC packet ownership; leader production stream verified separately.")
 
 
