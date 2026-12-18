@@ -289,6 +289,7 @@ static uint8_t USBD_CDC_ReceivePacket(USBD_HandleTypeDef *h) {
     (void)h; return USBD_OK;
 }
 uint32_t HAL_GetTick(void) { return fake_tick; }
+static int8_t CDC_Receive_HS(uint8_t *Buf, uint32_t *Len);
 static usb_cdc_rx_queue_t s_usb_cdc_rx_queue;
 static volatile uint8_t s_usb_cdc_rx_queue_ready;
 static pc_rx_review review;
