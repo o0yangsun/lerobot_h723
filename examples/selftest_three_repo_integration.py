@@ -253,4 +253,38 @@ with tempfile.TemporaryDirectory() as d:
         a.car_disconnect();assert held()==replacement
         r.disconnect();assert len(fl.written)==1
     print("C report -> Python device classes -> C receivers: 5 mode cases, reverse + loss/epoch/held PASS")
+    # Compose the separate host authority model with the C receiver using
+    # trusted, synthetic metadata. No real session or authority transport.
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from review.authority_model import Gate,State
+    g=Gate(10,5,8)
+    a.car_init()
+    def sample(t,epoch,source,seq=0):
+        return g.feedback(t,epoch,source,seq,t,fresh_event=True,valid=True)
+    def dispatch(t,epoch,seq,issued,packet,mode="teleop",valid=True):
+        ok=g.action(t,epoch,mode,seq,issued,packet,validated=valid)
+        if ok: car_feed(t,epoch,packet)
+        return ok
+    assert g.connect(0,1)
+    assert sample(0,1,"leader") and sample(0,1,"follower")
+    assert not dispatch(0,1,0,0,frame)
+    assert g.authorize(1,1,"teleop",approved=True,transition_verified=True)
+    assert dispatch(1,1,0,1,frame) and held()==frame and g.held==frame
+    assert not dispatch(2,1,0,2,replacement)
+    assert not dispatch(2,1,1,2,replacement,mode="policy")
+    assert not dispatch(6,1,1,1,replacement)
+    g.poll(10);a.car_poll(201)
+    assert g.state is State.FAULT_LATCHED and held()==frame and g.held==frame
+    assert g.begin_recovery(202,2)
+    a.car_rearm(2)
+    assert not dispatch(202,2,0,202,replacement)
+    assert sample(202,2,"leader") and sample(202,2,"follower")
+    assert not g.authorize(202,2,"teleop",approved=True,transition_verified=False)
+    assert g.authorize(203,2,"teleop",approved=True,transition_verified=True)
+    assert not dispatch(203,1,1,203,replacement)
+    assert not dispatch(203,2,1,202,replacement)
+    assert a.car_count()==1 and held()==frame and g.held==frame
+    assert dispatch(204,2,0,204,replacement)
+    assert a.car_count()==2 and held()==replacement and g.held==replacement
+    print("Isolated authority -> C watchdog adapter: held bytes and fresh authorized replacement PASS")
 print("Pinned three-repository integration: PASS")
