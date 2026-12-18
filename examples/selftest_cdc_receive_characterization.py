@@ -1,8 +1,8 @@
 """Host characterization of real CDC RX callbacks and the vehicle task stream parser.
 
 The vehicle review branch now uses an ISR-safe SPSC queue and task-side frame
-assembly. The leader branch is intentionally left unchanged in this phase and
-is tested as a known single-slot gap. No hardware or motors are used.
+assembly. Both firmware review branches now have the same ISR-safe queue; the leader
+production stream parser is separately exercised by review/wire/test_cdc_stream.py. No hardware or motors are used.
 """
 import ctypes as C
 from pathlib import Path
@@ -49,54 +49,12 @@ def compile_shared(root, name, source, include_dirs=()):
     return C.CDLL(str(sofile))
 
 
-def test_leader_single_slot(root):
-    source = (leader / "USB_DEVICE/App/usbd_cdc_if.c").read_text()
-    callback = extract(
-        source, "static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)"
+def test_leader_queue(root):
+    # Run the actual callback/queue test maintained beside the leader firmware.
+    subprocess.run(
+        [sys.executable, str(leader / "review/wire/test_rx_buffer.py")],
+        check=True,
     )
-    harness = r"""
-#include <stdint.h>
-#include <string.h>
-#define APP_RX_DATA_SIZE 2048u
-#define USBD_OK 0
-typedef struct { uint32_t unused; } USBD_HandleTypeDef;
-static USBD_HandleTypeDef hUsbDeviceHS;
-static uint8_t UserRxBufferHS[APP_RX_DATA_SIZE];
-uint8_t USB_Received_Data[APP_RX_DATA_SIZE];
-uint32_t USB_Received_Len;
-volatile uint8_t USB_Data_Ready_Flag;
-static uint8_t USBD_CDC_SetRxBuffer(USBD_HandleTypeDef *h, uint8_t *p) {
-    (void)h; (void)p; return USBD_OK;
-}
-static uint8_t USBD_CDC_ReceivePacket(USBD_HandleTypeDef *h) {
-    (void)h; return USBD_OK;
-}
-""" + callback + r"""
-void test_rx(const uint8_t *p, uint32_t n) {
-    CDC_Receive_HS((uint8_t *)p, &n);
-}
-int test_read(uint8_t *p, uint32_t *n) {
-    if (!USB_Data_Ready_Flag) return 0;
-    *n = USB_Received_Len;
-    memcpy(p, USB_Received_Data, *n);
-    return 1;
-}
-"""
-    lib = compile_shared(root, "leader_mailbox", harness)
-    u8 = C.c_uint8
-    lib.test_rx.argtypes = [C.POINTER(u8), C.c_uint32]
-    lib.test_read.argtypes = [C.POINTER(u8), C.POINTER(C.c_uint32)]
-    lib.test_read.restype = C.c_int
-    first = bytes((0xFF, 0x05, 0x61, 0x1B, 0x11, 0x22))
-    second = bytes((0xFF, 0x05, 0x61, 0x1B, 0x33, 0x44, 0x55))
-    for packet in (first, second):
-        buf = (u8 * len(packet)).from_buffer_copy(packet)
-        lib.test_rx(buf, len(packet))
-    out = (u8 * 2048)()
-    length = C.c_uint32()
-    assert lib.test_read(out, C.byref(length)) == 1
-    assert bytes(out[: length.value]) == second
-    print("leader: actual CDC callback still overwrites an unconsumed packet (known gap)")
 
 
 def make_vehicle_frame(angles, effort=-12, control=1, process=0):
@@ -300,7 +258,7 @@ def main():
     checked_head(leader, LEADER_SHA)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        test_leader_single_slot(root)
+        test_leader_queue(root)
         test_vehicle_queue_and_stream(root)
     print("CDC receive characterization complete: vehicle queue/stream fixed in review branch; leader gap remains.")
 
