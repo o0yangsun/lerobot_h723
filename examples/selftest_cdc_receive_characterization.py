@@ -1002,11 +1002,11 @@ int main(void) {{
     usb_pc_service();
     assert(usb_pc_hold_req==0u && usb_pc_target_flag==0u && s_last_target_ms==0u);
     assert(usb_pc_hold_cnt==1u && goto_count==STS3215_NUM);
-    for (unsigned i=0;i<STS3215_NUM;i++) {
+    for (unsigned i=0;i<STS3215_NUM;i++) {{
         assert(goto_goal[i]>current_deg[i]-0.0001f && goto_goal[i]<current_deg[i]+0.0001f);
         assert(usb_pc_target_deg[i]>current_deg[i]-0.0001f &&
                usb_pc_target_deg[i]<current_deg[i]+0.0001f);
-    }
+    }}
     unsigned after_hold=goto_count;
     assert(usb_pc_arm_write_apply()==0u && goto_count==after_hold);
 
