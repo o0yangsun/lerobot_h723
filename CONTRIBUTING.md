@@ -4,7 +4,7 @@ Use a separate branch and keep changes focused. Describe the hardware, firmware 
 
 ## Validation
 
-Run the hardware-free checks in README.en.md in separate Python processes. Report actual results, including failures and skipped tests. Follow the A (physical hardware), B (simulation), C (static analysis) evidence convention in TOOLS_GUIDE.md.
+Run the hardware-free checks listed in README.md and docs/deployment.md in separate Python processes. Report actual results, including failures and skipped tests. Follow the A (physical hardware), B (simulation), C (static analysis) evidence convention in TOOLS_GUIDE.md.
 
 Do not run motion-producing examples in CI. Changes to frame layouts, coordinate signs, torque, limits or stale-data handling require separate review and controlled hardware validation before deployment.
 
