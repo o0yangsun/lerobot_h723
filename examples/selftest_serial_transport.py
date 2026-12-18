@@ -49,6 +49,7 @@ class Port:
         if self.writing: self.overlap=True
         self.is_open=False
 
+real_serial=serial.Serial
 serial.Serial=Port
 FRAME=build_frame(ID_LEADER_UP,b"fixture")
 errors=[]; checks=0
@@ -156,6 +157,37 @@ p.release.set();a.join(3);assert not a.is_alive()
 check(out==["rejected"] and l.tx_frames==0,"RX fault during TX reports uncertainty")
 check(rejected(lambda:l.send(FRAME)) and len(p.writes)==1,"faulted in-flight write not repeated")
 l.close()
+
+# Exercise the real pyserial driver through an OS pseudoterminal on Linux.
+# A PTY is not a USB CDC device; this checks OS serial I/O only.
+import sys
+serial.Serial=real_serial
+if sys.platform.startswith("linux"):
+    import os,pty,select
+    master,slave=pty.openpty()
+    link=None
+    try:
+        link=SerialLink(os.ttyname(slave))
+        os.write(master,FRAME[:3])
+        time.sleep(.01)
+        os.write(master,FRAME[3:]+FRAME)
+        check(wait_for(lambda:link.rx_frames==2),"real PTY split/coalesced receive")
+        link.send(FRAME)
+        got=bytearray()
+        deadline=time.monotonic()+1
+        while len(got)<len(FRAME) and time.monotonic()<deadline:
+            if select.select([master],[],[],.05)[0]:
+                got.extend(os.read(master,4096))
+        check(bytes(got)==FRAME,"real PTY exact write")
+        os.close(master);master=None
+        check(wait_for(lambda:not link.is_open),"real PTY peer loss")
+        check(link.latest(ID_LEADER_UP) is None and rejected(lambda:link.send(FRAME)),
+              "real PTY peer loss clears cache and rejects TX")
+        print("real Linux pyserial PTY: PASS")
+    finally:
+        if link is not None: link.close()
+        if master is not None: os.close(master)
+        os.close(slave)
 
 print(f"serial transport: {checks} checks passed; failures={errors}")
 assert not errors,errors
