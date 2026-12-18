@@ -701,6 +701,8 @@ static uint8_t pub_push_msg(publisher_t *pub, void *data) {
     return 1u;
 }
 static uint8_t sub_get_msg(subscriber_t *sub, void *data) {
+    (void)transmission_subscribe_ins_data;
+    (void)transmission_subscribe_arm_feedback_data;
     if (sub == subscribe_cmd_pc_arm_topic) memcpy(data, &topic_arm_cache, sizeof topic_arm_cache);
     return 1u;
 }
