@@ -343,7 +343,8 @@ class ArmH723Leader(Teleoperator):
         self.home_nest_deg = None
         self.nest_ok = False
         try:
-            self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
+            self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name,
+                                   rx_gap_timeout_s=self.config.max_stale_s)
             self.configure()
 
             # 等第一帧：能收到 0x60 才说明"板子在跑 + 协议对得上"
