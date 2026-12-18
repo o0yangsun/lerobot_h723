@@ -16,13 +16,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: o0yangsun/Engineering_Robot_H723_
-          ref: 5534bc32bf1140a973dfd74cb620c6596e2d196b
+          ref: 02c115f5d87a0d773b5f610f8bda401dbaf3918c
           path: vehicle
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: o0yangsun/UserController
-          ref: 235bc7abad1b93dd4d0e9972b5727ac2b3ad24b1
+          ref: 05ff06e623f7523fb7cdd74c5f8929e9168c3fb8
           path: leader
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -43,6 +43,13 @@ jobs:
           /tmp/h723-watchdog
           python leader/review/wire/test_leader_receiver.py
           python leader/review/wire/test_rx_buffer.py
+          for dir in vehicle/review/watchdog leader/review/wire; do
+            cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -pthread "$dir/test_rx_ownership.c" -o /tmp/rx-ownership
+            /tmp/rx-ownership
+            python "$dir/test_tx_ownership.py"
+            cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all "$dir/test_command_candidate.c" -o /tmp/command-candidate
+            /tmp/command-candidate
+          done
       - name: Run cross-language integration
         working-directory: python
         run: python examples/selftest_three_repo_integration.py ../vehicle ../leader
