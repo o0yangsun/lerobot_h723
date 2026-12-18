@@ -194,3 +194,31 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 5. 本轮没有改动电机参数、软限位、机械零点、保持目标语义或下游电机控制策略。
 
 下一阶段继续限于 review 分支与 host-only 验证；在协议身份限制、watchdog 阈值及真机恢复行为得到进一步验证前，不接入生产 watchdog、不烧录、不合并。
+
+
+## 11. 2026-12-18 DTR 到生产解析器的端到端验证
+
+本节为第 10 节之后的最新进展，覆盖 DTR 控制回调、真实 CDC OUT 回调、生产 SPSC queue 和生产 task-side frame parser 的同链路测试。只更新 review 分支和测试，不改变原始应用 wire frame。
+
+### 最新代码基线
+
+| 仓库 | Review 分支 | HEAD | 相对原始分支 |
+| --- | --- | --- | --- |
+| lerobot_h723 | review/latest-protocol | [530bec6](https://github.com/o0yangsun/lerobot_h723/commit/530bec6520926281d54e9b981d057371ce50f091) | main ahead 186 |
+| Engineering_Robot_H723_ | review/pc-command-watchdog | [d748492](https://github.com/o0yangsun/Engineering_Robot_H723_/commit/d7484926df6c74e4757c4031ce8a5aec50d1ce85) | vla ahead 51 |
+| UserController | review/wire-regression | [a27acab](https://github.com/o0yangsun/UserController/commit/a27acabd1f442f64da54553c0bf10ddd57cde437) | vla ahead 44 |
+
+### 新增端到端测试
+
+- 车辆端：真实 CDC_Control_HS 识别 DTR low/high；测试向真实 CDC_Receive_HS 注入 packet，经 SPSC queue 和从 transmission_task.c 提取的生产 parser 处理。DTR low 前已排队的完整旧目标和 parser 中的半帧均被丢弃；重连后的旧帧后缀不能拼接成目标；新完整目标可正常更新。日志：vehicle actual CDC DTR -> queue -> production parser PASS。
+- 主臂端：同样执行真实 CDC_Control_HS、CDC_Receive_HS、SPSC queue 与 usb_pc_rx_stream_feed()。旧目标队列和 partial frame 被清除，旧后缀不能刷新 s_last_target_ms，新完整 0x61 目标被接受。日志：leader actual CDC DTR -> queue -> production parser PASS。
+- 两端均验证重复 DTR 和 RTS-only 变化不会额外推进 epoch；最后有效目标在 reset/close/open 期间保留。
+- 主臂 review 分支新增的生产路径回归单独通过：[Leader wire review](https://github.com/o0yangsun/UserController/actions/runs/50294190177)；Debug/Release 交叉编译通过：[STM32 cross-build](https://github.com/o0yangsun/UserController/actions/runs/50294199182)。
+- 最新三仓库联合测试 Push：[50294376325](https://github.com/o0yangsun/lerobot_h723/actions/runs/50294376325) success；PR：[50294383443](https://github.com/o0yangsun/lerobot_h723/actions/runs/50294383443) success。两组日志都包含车辆和主臂的 DTR -> queue -> production parser 端到端 PASS。
+- 最新 Hardware-free checks：[Push 50294376337](https://github.com/o0yangsun/lerobot_h723/actions/runs/50294376337)、[PR 50294383489](https://github.com/o0yangsun/lerobot_h723/actions/runs/50294383489)：selftests 与 package 已通过；upstream-smoke 是 continue-on-error advisory，不作为本轮主线阻塞门禁。
+
+### 本阶段结论与边界
+
+软件层的断流/重连边界已从分离单测推进到两块固件生产接收回调与生产解析器的组合 Host 测试。测试证明 DTR 边界能清理设备端 queued packet 和 partial frame，且不会清空最后有效目标；重连后的新完整帧可以更新目标。
+
+这仍不是 USB/RTOS 真机测试。现有 wire frame 没有 session ID/sequence，不能识别主机在新会话主动重发的旧 payload；DTR 不会为旧协议创造端到端消息身份。车辆 watchdog 仍为 host-only 模型，200 ms 不是部署阈值。未验证真实 pyserial/USB DTR、FreeRTOS 抢占、拔插恢复、机械运动或急停；未烧录、未合并，PR #2 继续保持 Draft。
