@@ -99,11 +99,15 @@ class Img:
 sys.modules["cv2"]=types.SimpleNamespace(IMWRITE_JPEG_QUALITY=1,
                                          imencode=lambda ext,img,params:(True,img))
 entered=threading.Event();release=threading.Event()
+new_entered=threading.Event();new_release=threading.Event()
 def old_hook():
     entered.set()
     assert release.wait(2)
     return Img(b"old")
-def new_hook(): return Img(b"new")
+def new_hook():
+    new_entered.set()
+    assert new_release.wait(2)
+    return Img(b"new")
 def wait(fn):
     until=time.monotonic()+1
     while time.monotonic()<until:
@@ -120,6 +124,9 @@ with tempfile.TemporaryDirectory() as folder:
     status.set_preview("front",new_hook)
     status.remove_preview("front",old_hook)
     release.set()
+    assert new_entered.wait(1)
+    check(not p.exists(),"old in-flight image never published")
+    new_release.set()
     check(wait(lambda:p.exists() and p.read_bytes()==b"new"),"replacement preview published")
     status.remove_preview("front",new_hook)
     check(wait(lambda:not status._preview_workers) and not p.exists(),"preview worker removed without stale image")
