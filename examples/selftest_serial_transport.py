@@ -225,8 +225,8 @@ check(len(created)==1 and not created[0].is_open,
 serial.Serial=Port
 
 
-// A driver that cannot change DTR cannot establish the firmware-side session
-// boundary. Fail closed and release the just-opened descriptor.
+# A driver that cannot change DTR cannot establish the firmware-side session
+# boundary. Fail closed and release the just-opened descriptor.
 created=[]
 def dtr_failure_factory(**kw):
     p=Port(**kw);p.dtr_fail=True;created.append(p);return p
