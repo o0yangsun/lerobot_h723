@@ -204,9 +204,9 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 
 | 仓库 | Review 分支 | HEAD | 相对原始分支 |
 | --- | --- | --- | --- |
-| lerobot_h723 | review/latest-protocol | [530bec6](https://github.com/o0yangsun/lerobot_h723/commit/530bec6520926281d54e9b981d057371ce50f091) | main ahead 186 |
+| lerobot_h723 | review/latest-protocol | [86db948](https://github.com/o0yangsun/lerobot_h723/commit/86db948d9ec152c6e955aea806b78f8571b2d4c9) | main ahead 192 |
 | Engineering_Robot_H723_ | review/pc-command-watchdog | [d748492](https://github.com/o0yangsun/Engineering_Robot_H723_/commit/d7484926df6c74e4757c4031ce8a5aec50d1ce85) | vla ahead 51 |
-| UserController | review/wire-regression | [a27acab](https://github.com/o0yangsun/UserController/commit/a27acabd1f442f64da54553c0bf10ddd57cde437) | vla ahead 44 |
+| UserController | review/wire-regression | [3131d18](https://github.com/o0yangsun/UserController/commit/3131d1801825a509624ecd8ce919f1a1e7380d5d) | vla ahead 46 |
 
 ### 新增端到端测试
 
@@ -222,3 +222,17 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 软件层的断流/重连边界已从分离单测推进到两块固件生产接收回调与生产解析器的组合 Host 测试。测试证明 DTR 边界能清理设备端 queued packet 和 partial frame，且不会清空最后有效目标；重连后的新完整帧可以更新目标。
 
 这仍不是 USB/RTOS 真机测试。现有 wire frame 没有 session ID/sequence，不能识别主机在新会话主动重发的旧 payload；DTR 不会为旧协议创造端到端消息身份。车辆 watchdog 仍为 host-only 模型，200 ms 不是部署阈值。未验证真实 pyserial/USB DTR、FreeRTOS 抢占、拔插恢复、机械运动或急停；未烧录、未合并，PR #2 继续保持 Draft。
+
+## 12. 2026-12-18 所有帧拆分边界的 DTR 恢复测试
+
+在第 11 节的端到端 DTR -> CDC queue -> 生产解析器测试基础上，进一步遍历每一种可能的半帧切分位置。
+
+- 车辆 0x21 目标帧：32 个非空拆分边界全部通过。
+- 主臂 0x61 目标帧：34 个非空拆分边界全部通过。
+- 每个切分位置均验证：旧帧前缀进入生产 parser 后触发 DTR close；queue 和 parser partial state 被清理；reopen 后只注入旧后缀不能更新最后有效目标；再次清理后新完整目标能被接受。
+- 这覆盖 SOF/header/length/payload/checksum 周围的所有切分点，而不是只选取一个固定 offset。两端在每个 case 中都检查最后有效目标保留。
+- 主臂测试提交：[3131d18](https://github.com/o0yangsun/UserController/commit/3131d1801825a509624ecd8ce919f1a1e7380d5d)，Host：[50295068158](https://github.com/o0yangsun/UserController/actions/runs/50295068158) success；Debug/Release：[50295067976](https://github.com/o0yangsun/UserController/actions/runs/50295067976) success。
+- 三仓库集成（Python 代码/测试基线 86db948）：Push [50295178387](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295178387) success；PR [50295182769](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295182769) success。日志明确记录 vehicle 32/32、leader 34/34 split boundaries PASS。
+- Hardware-free Push [50295178352](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295178352)：selftests 与 package success，upstream-smoke 为 advisory；PR [50295182711](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295182711) 的 selftests 已通过，package 与 advisory job 当时仍在运行。
+
+结论：在 Host harness 中，DTR 清理对车辆与主臂生产解析器的所有帧切分位置均通过；这不替代真机 USB CDC / FreeRTOS 中断抢占和机械安全测试。
