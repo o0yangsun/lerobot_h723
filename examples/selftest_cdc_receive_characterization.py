@@ -260,7 +260,7 @@ def main():
         root = Path(tmp)
         test_leader_queue(root)
         test_vehicle_queue_and_stream(root)
-    print("CDC receive characterization complete: vehicle queue/stream fixed in review branch; leader gap remains.")
+    print("CDC receive characterization complete: both firmware review branches preserve CDC packet ownership; leader production stream verified separately.")
 
 
 if __name__ == "__main__":
