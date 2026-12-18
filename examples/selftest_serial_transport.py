@@ -21,6 +21,16 @@ class Port:
         self.reset_input_calls=0
         self.reset_output_calls=0
         self.reset_fail=False
+        self.dtr_fail=False
+        self._dtr=True
+        self.dtr_history=[]
+    @property
+    def dtr(self): return self._dtr
+    @dtr.setter
+    def dtr(self,value):
+        if self.dtr_fail: raise OSError("DTR control line unsupported")
+        self._dtr=bool(value)
+        self.dtr_history.append(self._dtr)
     def reset_input_buffer(self):
         self.reset_input_calls += 1
         if self.reset_fail: raise OSError("input buffer reset unsupported")
@@ -79,8 +89,9 @@ def rejected(fn):
 
 for mode in ("short","zero","none","error"):
     l,p=make()
-    check(p.reset_input_calls==1 and p.reset_output_calls==1,
-          mode+" new session clears RX and TX buffers before reader starts")
+    check(p.reset_input_calls==2 and p.reset_output_calls==2,
+          mode+" new session clears buffers before and after the DTR boundary")
+    check(p.dtr_history[:2]==[False,True],mode+" explicitly toggles CDC DTR for a new session")
     p.rx.extend(FRAME)
     assert wait_for(lambda:l.latest(ID_LEADER_UP) is not None)
     p.mode=mode
@@ -108,6 +119,7 @@ check(l.tx_frames==1 and l.tx_bytes==len(FRAME),"full write counts")
 check(p.flushes==0,"no potentially unbounded flush")
 l.close()
 check(not l.is_open and l.latest(ID_LEADER_UP) is None,"close clears cache")
+check(p.dtr_history[-1] is False,"close deasserts DTR to close the CDC session")
 n=len(p.writes)
 check(rejected(lambda:l.send(FRAME)) and len(p.writes)==n,"closed link refuses write")
 l.close()
@@ -212,6 +224,18 @@ check(len(created)==1 and not created[0].is_open,
       "buffer reset failure closes the just-opened descriptor")
 serial.Serial=Port
 
+
+// A driver that cannot change DTR cannot establish the firmware-side session
+// boundary. Fail closed and release the just-opened descriptor.
+created=[]
+def dtr_failure_factory(**kw):
+    p=Port(**kw);p.dtr_fail=True;created.append(p);return p
+serial.Serial=dtr_failure_factory
+check(rejected(lambda:SerialLink("NO_HARDWARE")),"DTR boundary failure refuses new session")
+check(len(created)==1 and not created[0].is_open,
+      "DTR boundary failure closes the just-opened descriptor")
+serial.Serial=Port
+
 # Exercise the real pyserial driver through an OS pseudoterminal on Linux.
 # A PTY is not a USB CDC device; this checks OS serial I/O only.
 import sys
@@ -221,7 +245,7 @@ if sys.platform.startswith("linux"):
     master,slave=pty.openpty()
     link=None
     try:
-        link=SerialLink(os.ttyname(slave))
+        link=SerialLink(os.ttyname(slave), require_dtr_session=False)
         os.write(master,FRAME[:3])
         time.sleep(.01)
         os.write(master,FRAME[3:]+FRAME)

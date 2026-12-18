@@ -534,7 +534,7 @@ class SerialLink:
       · 有独立收线程才能提供"这一帧多旧"的判断，从而做失联检测。
     """
 
-    def __init__(self, port: str, baudrate: int = 115200, name: str = "link", *, rx_gap_timeout_s: float | None = None) -> None:
+    def __init__(self, port: str, baudrate: int = 115200, name: str = "link", *, rx_gap_timeout_s: float | None = None, require_dtr_session: bool = True) -> None:
         try:
             import serial  # pyserial
         except ImportError as e:  # pragma: no cover
@@ -546,6 +546,7 @@ class SerialLink:
         if rx_gap_timeout_s is not None and (not math.isfinite(rx_gap_timeout_s) or rx_gap_timeout_s <= 0):
             raise ValueError("rx_gap_timeout_s must be finite and positive")
         self._rx_gap_timeout_s = rx_gap_timeout_s
+        self._require_dtr_session = bool(require_dtr_session)
 
         # timeout 要小：收线程每轮最多阻塞这么久，才能及时响应 stop
         #
@@ -574,13 +575,23 @@ class SerialLink:
             # data or replaying queued TX bytes as a fresh session.
             self._ser.reset_input_buffer()
             self._ser.reset_output_buffer()
+            if self._require_dtr_session:
+                # DTR is a CDC control-plane session marker, not an application
+                # frame. Force a low/high transition on every open so firmware
+                # can flush queued packets and partial frames even when the USB
+                # device stayed enumerated across a process/COM-port restart.
+                self._ser.dtr = False
+                self._ser.dtr = True
+                # Discard telemetry emitted while the control line was toggled.
+                self._ser.reset_input_buffer()
+                self._ser.reset_output_buffer()
         except Exception as e:  # noqa: BLE001
             try:
                 self._ser.close()
             except Exception:  # noqa: BLE001
                 pass
             raise OSError(
-                f"{self.name}: cannot clear serial RX/TX buffers; refusing new session"
+                f"{self.name}: cannot clear serial RX/TX buffers or establish CDC DTR session boundary; refusing new session"
             ) from e
 
         self.parser = FrameParser()
@@ -720,6 +731,13 @@ class SerialLink:
                 return
             if self._thread.is_alive() and self._thread is not threading.current_thread():
                 self._thread.join(timeout=0.5)
+            if self._require_dtr_session:
+                try:
+                    self._ser.dtr = False
+                except Exception as e:  # noqa: BLE001
+                    # The next open repeats a mandatory low/high transition and
+                    # fails closed if the driver cannot establish it.
+                    logger.debug("[%s] DTR deassert during close failed: %s", self.name, e)
             try:
                 self._ser.close()
             except Exception as e:

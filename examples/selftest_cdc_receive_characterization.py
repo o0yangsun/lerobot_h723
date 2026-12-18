@@ -11,8 +11,8 @@ import subprocess
 import sys
 import tempfile
 
-VEHICLE_SHA = "12cff358a2ef9f5a2885f895806a86bfcdabfffb"
-LEADER_SHA = "f174eee26208a2ef2e09fa1edd89552a4b874ffa"
+VEHICLE_SHA = "770e2bf42ebbdb11cd5b2cbbc69badd9f6a9fdfd"
+LEADER_SHA = "da1974a9eb6500eea6e00897384640ea3227c22e"
 vehicle, leader = map(Path, sys.argv[1:3])
 
 
@@ -34,7 +34,7 @@ def extract(source, signature):
     return source[start:end]
 
 
-def compile_shared(root, name, source, include_dirs=()):
+def compile_shared(root, name, source, include_dirs=(), extra_flags=()):
     cfile = root / f"{name}.c"
     sofile = root / f"{name}.so"
     cfile.write_text(source)
@@ -42,6 +42,7 @@ def compile_shared(root, name, source, include_dirs=()):
         "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
         "-fsanitize=undefined", "-fno-sanitize-recover=all", "-shared", "-fPIC",
     ]
+    command += list(extra_flags)
     for directory in include_dirs:
         command += ["-I", str(directory)]
     command += [str(cfile), "-o", str(sofile)]
@@ -400,6 +401,104 @@ void run_test(void) {{
     lib.run_test()
 
 
+
+def test_cdc_dtr_control(root, repo, label):
+    """Execute the real CDC_Control_HS callback against the production queue header."""
+    usb = (repo / "USB_DEVICE/App/usbd_cdc_if.c").read_text()
+    callback = extract(
+        usb, "static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)"
+    )
+    preamble = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include "usb_cdc_rx_queue.h"
+#define USBD_OK 0
+#define CDC_SEND_ENCAPSULATED_COMMAND 0x00u
+#define CDC_GET_ENCAPSULATED_RESPONSE 0x01u
+#define CDC_SET_COMM_FEATURE 0x02u
+#define CDC_GET_COMM_FEATURE 0x03u
+#define CDC_CLEAR_COMM_FEATURE 0x04u
+#define CDC_SET_LINE_CODING 0x20u
+#define CDC_GET_LINE_CODING 0x21u
+#define CDC_SET_CONTROL_LINE_STATE 0x22u
+#define CDC_SEND_BREAK 0x23u
+static usb_cdc_rx_queue_t s_usb_cdc_rx_queue;
+static volatile uint8_t s_usb_cdc_rx_queue_ready;
+static uint8_t s_cdc_dtr_state_known;
+static uint8_t s_cdc_dtr_asserted;
+"""
+    body = r"""
+void test_init(void) {
+    usb_cdc_rx_init(&s_usb_cdc_rx_queue);
+    s_usb_cdc_rx_queue_ready = 1u;
+    s_cdc_dtr_state_known = 0u;
+    s_cdc_dtr_asserted = 0u;
+}
+int test_control(uint16_t state) {
+    uint8_t pbuf[2] = {(uint8_t)state, (uint8_t)(state >> 8)};
+    return CDC_Control_HS(CDC_SET_CONTROL_LINE_STATE, pbuf, 0u);
+}
+int test_push(uint32_t tick) {
+    const uint8_t bytes[3] = {0xFFu, 0x05u, 0x21u};
+    return usb_cdc_rx_push_isr(&s_usb_cdc_rx_queue, tick, bytes, sizeof bytes) ? 1 : 0;
+}
+int test_take_fault(uint32_t *epoch) {
+    return usb_cdc_rx_take_fault_task(&s_usb_cdc_rx_queue, epoch) ? 1 : 0;
+}
+int test_pop(uint32_t *epoch, uint32_t *tick) {
+    usb_cdc_rx_event_t event;
+    if (!usb_cdc_rx_pop_task(&s_usb_cdc_rx_queue, &event)) return 0;
+    *epoch = event.epoch;
+    *tick = event.tick_ms;
+    return 1;
+}
+"""
+    lib = compile_shared(
+        root, f"{label}_cdc_dtr_control",
+        preamble + "\n" + callback + "\n" + body,
+        [repo / "USB_DEVICE/App"],
+        extra_flags=("-Wno-unused-parameter",),
+    )
+    lib.test_init.argtypes = []
+    lib.test_control.argtypes = [C.c_uint16]
+    lib.test_push.argtypes = [C.c_uint32]
+    lib.test_take_fault.argtypes = [C.POINTER(C.c_uint32)]
+    lib.test_pop.argtypes = [C.POINTER(C.c_uint32), C.POINTER(C.c_uint32)]
+
+    lib.test_init()
+    assert lib.test_push(10) == 1
+    assert lib.test_control(0x0001) == 0
+    epoch = C.c_uint32()
+    assert lib.test_take_fault(C.byref(epoch)) == 1 and epoch.value == 2
+    tick = C.c_uint32()
+    assert lib.test_pop(C.byref(epoch), C.byref(tick)) == 0
+
+    # Repeated DTR and RTS-only changes must not create another epoch.
+    assert lib.test_control(0x0001) == 0
+    assert lib.test_control(0x0003) == 0
+    assert lib.test_take_fault(C.byref(epoch)) == 0 and epoch.value == 2
+
+    # DTR low (close), then high (open), each flushes pending packet snapshots.
+    assert lib.test_push(20) == 1
+    assert lib.test_control(0x0000) == 0
+    assert lib.test_take_fault(C.byref(epoch)) == 1 and epoch.value == 3
+    assert lib.test_pop(C.byref(epoch), C.byref(tick)) == 0
+
+    assert lib.test_push(30) == 1
+    assert lib.test_control(0x0001) == 0
+    assert lib.test_take_fault(C.byref(epoch)) == 1 and epoch.value == 4
+    assert lib.test_pop(C.byref(epoch), C.byref(tick)) == 0
+
+    # A packet received after the boundary remains in the current epoch.
+    assert lib.test_push(40) == 1
+    assert lib.test_control(0x0003) == 0
+    assert lib.test_take_fault(C.byref(epoch)) == 0 and epoch.value == 4
+    assert lib.test_pop(C.byref(epoch), C.byref(tick)) == 1
+    assert epoch.value == 4 and tick.value == 40
+    print(f"{label}: actual CDC_Control_HS DTR close/open transitions flush stale queue entries PASS")
+
+
 def main():
     checked_head(vehicle, VEHICLE_SHA)
     checked_head(leader, LEADER_SHA)
@@ -408,6 +507,8 @@ def main():
         test_leader_queue(root)
         test_vehicle_queue_and_stream(root)
         test_vehicle_queue_watchdog(root)
+        test_cdc_dtr_control(root, vehicle, "vehicle")
+        test_cdc_dtr_control(root, leader, "leader")
     print("CDC receive characterization complete: both firmware review branches preserve CDC packet ownership; leader production stream verified separately.")
 
 

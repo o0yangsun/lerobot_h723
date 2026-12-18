@@ -16,13 +16,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: o0yangsun/Engineering_Robot_H723_
-          ref: 12cff358a2ef9f5a2885f895806a86bfcdabfffb
+          ref: 770e2bf42ebbdb11cd5b2cbbc69badd9f6a9fdfd
           path: vehicle
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: o0yangsun/UserController
-          ref: f174eee26208a2ef2e09fa1edd89552a4b874ffa
+          ref: da1974a9eb6500eea6e00897384640ea3227c22e
           path: leader
           persist-credentials: false
       - uses: actions/setup-python@v5
