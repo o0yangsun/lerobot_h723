@@ -158,6 +158,41 @@ check(out==["rejected"] and l.tx_frames==0,"RX fault during TX reports uncertain
 check(rejected(lambda:l.send(FRAME)) and len(p.writes)==1,"faulted in-flight write not repeated")
 l.close()
 
+# A suspended reader may find old buffered bytes after resuming. Reject
+# rather than re-stamp them as fresh. Use short test-only gap window.
+class GapPort(Port):
+    def read(self,n):
+        if not self.enter.is_set():
+            self.enter.set()
+            assert self.release.wait(2)
+        return super().read(n)
+serial.Serial=GapPort
+l=SerialLink("NO_HARDWARE",rx_gap_timeout_s=.08);p=l._ser
+assert p.enter.wait(1)
+p.rx.extend(FRAME)
+time.sleep(.12)
+p.release.set()
+check(wait_for(lambda:not l.is_open),"reader stall faults before buffered publication")
+check(l.latest(ID_LEADER_UP) is None and l.rx_frames==0,"reader gap cannot restamp buffered frame")
+check(rejected(lambda:l.send(FRAME)) and not p.writes,"reader gap blocks TX")
+l.close()
+serial.Serial=Port
+
+# Reader-thread startup failure closes the already-open descriptor.
+created=[]
+def factory(**kw):
+    p=Port(**kw);created.append(p);return p
+serial.Serial=factory
+original_start=threading.Thread.start
+def fail_start(self): raise RuntimeError("thread start failure")
+threading.Thread.start=fail_start
+try:
+    check(rejected(lambda:SerialLink("NO_HARDWARE")),"thread startup failure propagated")
+    check(len(created)==1 and not created[0].is_open,"thread startup rolls back descriptor")
+finally:
+    threading.Thread.start=original_start
+    serial.Serial=Port
+
 # Exercise the real pyserial driver through an OS pseudoterminal on Linux.
 # A PTY is not a USB CDC device; this checks OS serial I/O only.
 import sys
