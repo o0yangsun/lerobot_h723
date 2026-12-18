@@ -619,7 +619,8 @@ class ArmH723Follower(Robot):
         self._nest_rad = None
         self._nest_pending = False
         try:
-            self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
+            self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name,
+                                   rx_gap_timeout_s=self.config.max_stale_s)
             for cam in self.cameras.values():
                 cam.connect()
             self.configure()
