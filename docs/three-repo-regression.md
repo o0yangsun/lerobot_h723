@@ -75,6 +75,15 @@ New workflow: [.github/workflows/three-repo-integration.yml](../.github/workflow
 
 First joint CI passed on Ubuntu 24.04, host GCC 13.3.0, strict warnings and UBSan. The PR runner tests GitHub's synthetic merge checkout, not a published merge. 128 vehicle and 128 leader C-generated reports decoded in Python; 128 vehicle and 128 leader Python-generated targets decoded by the actual C receivers through the isolated stream adapters. Five binary/torque mode scenarios use actual Python device methods between the C report and receiver functions, including reverse leader targets, stale leader rejection, retained vehicle frame, timeout, old generation, cached event and checksum rejection. All positions and efforts in the script are test fixtures. The C extraction uses hardware stubs and host little-endian floating point, not production scheduling or a motor simulation.
 
-Follow-up test at 30ac4070e669a9937e7fc0038dbb94d0632b60cf checks a distinct fresh replacement packet and composes the offline Python authority model with the isolated C watchdog adapter. The generation, timestamps and approval/transition evidence are synthetic trusted inputs, not implemented wire-level authority. Consult the actual CI result before claiming success. Host gate and C watchdog time windows are independent fixture values. No live integration, source authentication, sensor freshness proof, physical rearm policy, task/ISR synchronization, or actual motor behavior is established. Original single-slot CDC overwrite remains reproduced by the pinned host regressions.
+Follow-up test at 30ac4070e669a9937e7fc0038dbb94d0632b60cf checks a distinct fresh replacement packet and composes the offline Python authority model with the isolated C watchdog adapter. The generation, timestamps and approval/transition evidence are synthetic trusted inputs, not implemented wire-level authority. The expanded integration job completed successfully ([CI](https://github.com/o0yangsun/lerobot_h723/actions/runs/50237628591), job 154942311638): all earlier scenarios plus isolated authority-to-C retained bytes and fresh authorized replacement passed. Host gate and C watchdog time windows are independent fixture values. No live integration, source authentication, sensor freshness proof, physical rearm policy, task/ISR synchronization, or actual motor behavior is established. Original single-slot CDC overwrite remains reproduced by the pinned host regressions.
 
 Previous full Python lifecycle CI at 74c0d61b85b00e2fbb993ccb54e38a4d0bacbd6f passed all jobs ([CI](https://github.com/o0yangsun/lerobot_h723/actions/runs/50230459063)). Latest joint and Python evidence must be checked separately; passing one is not a substitute for the other.
+
+
+To reproduce the integrated test on Linux, clone all three review branches into sibling directories; check out vehicle and leader at the exact SHA above and Python at 30ac4070e669a9937e7fc0038dbb94d0632b60cf. In the Python environment described in deployment.md, run:
+
+```sh
+python examples/selftest_three_repo_integration.py ../Engineering_Robot_H723_ ../UserController
+```
+
+The runner checks both firmware HEADs against the expected SHAs. No serial port is opened. This is an additional host-level evidence gate, not authorization to merge or flash.
