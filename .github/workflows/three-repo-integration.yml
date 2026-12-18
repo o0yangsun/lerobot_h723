@@ -25,12 +25,15 @@ jobs:
           ref: 18a3e885fb014a6a73af05ae6b5c59cbbc2aef5d
           path: leader
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: o0yangsun/EnginerrUp
-          ref: a6c3823113e779410baf28fb04abbbf77cc2a526
-          path: engineerup
-          persist-credentials: false
+      - name: Fetch pinned EnginerrUp communication source without submodules
+        run: |
+          git init engineerup
+          git -C engineerup remote add origin https://github.com/o0yangsun/EnginerrUp.git
+          git -C engineerup sparse-checkout init --cone
+          git -C engineerup sparse-checkout set src/rm_communication/bubble_protocol
+          git -C engineerup fetch --no-tags --no-recurse-submodules --depth=1 origin a6c3823113e779410baf28fb04abbbf77cc2a526
+          git -C engineerup -c submodule.recurse=false checkout --detach FETCH_HEAD
+          test "$(git -C engineerup rev-parse HEAD)" = a6c3823113e779410baf28fb04abbbf77cc2a526
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
