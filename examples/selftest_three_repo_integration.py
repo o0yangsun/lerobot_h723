@@ -17,7 +17,7 @@ from lerobot_arm_h723.arm_h723_leader import ArmH723Leader, ArmH723LeaderConfig
 from lerobot_arm_h723.arm_h723_follower import ArmH723Follower, ArmH723FollowerConfig
 from lerobot.utils.errors import DeviceNotConnectedError
 
-CAR_SHA="fe41b94880f46083fd47309a497d3501d8011c58"
+CAR_SHA="5752bfb3c5aef1bb400ff7eab5bd0163f36ed786"
 LEADER_SHA="18a3e885fb014a6a73af05ae6b5c59cbbc2aef5d"
 car,leader=map(Path,sys.argv[1:3])
 for path,sha in ((car,CAR_SHA),(leader,LEADER_SHA)):
