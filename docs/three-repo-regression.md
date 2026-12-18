@@ -143,3 +143,45 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 3. 车辆 watchdog 模型尚未接入生产任务；leader 保留既有 200ms stale-target guard，但完整会话状态机仍待审查。
 4. 现有 wire frame 没有 session ID/sequence。设备端 reset 可清空旧 queue/partial frame，但无法仅凭旧协议区分“主机重连后主动重发的旧目标”和真正新目标；Python 端 flush/action reset 或新增握手仍需进一步审查。
 5. 未修改电机参数、限位、控制策略，未烧录固件，未合并 PR。
+
+
+## 10. 2026-12-18 最新 review HEAD 同步与复验
+
+本节覆盖前文固定版本表中的旧 review SHA。三个仓库当前审查分支 HEAD 已同步为：
+
+| 仓库 | 审查分支 | 当前 HEAD | 相对原始基线 |
+| --- | --- | --- | --- |
+| lerobot_h723 | review/latest-protocol | 301573dcf036dd549becb4d1d949ffddf41d301b | main ahead 177 |
+| Engineering_Robot_H723_ | review/pc-command-watchdog | 12cff358a2ef9f5a2885f895806a86bfcdabfffb | vla ahead 49 |
+| UserController | review/wire-regression | f174eee26208a2ef2e09fa1edd89552a4b874ffa | vla ahead 41 |
+
+从旧固定版本到两个固件当前 HEAD 的新增提交只增加了真实 CDC SPSC 队列的 pthread 并发压力测试及其 CI 配置；随后修正编译命令中的 USB_DEVICE/App include path。比较结果未显示生产固件源码改动。两个新测试分别以单生产者/单消费者并发传递 100,000 个 packet snapshots，验证顺序、tick、epoch 与数据内容。
+
+### 最新固件 Host 与交叉编译
+
+| 仓库 | Host / wire | Debug / Release cross-build |
+| --- | --- | --- |
+| Engineering_Robot_H723_ | [50285625951](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50285625951) success | [50285625240](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50285625240) success |
+| UserController | [50285630585](https://github.com/o0yangsun/UserController/actions/runs/50285630585) success | [50285630448](https://github.com/o0yangsun/UserController/actions/runs/50285630448) success |
+
+首次新增压力测试失败原因是 CI 编译命令漏掉固件头文件搜索路径；仅修正 workflow 编译参数后，Host 和交叉编译均重新通过。没有修改队列实现本身。
+
+### 最新三仓库集成结果
+
+- Push integration：[Run 99 / 50286286181](https://github.com/o0yangsun/lerobot_h723/actions/runs/50286286181) success。
+- Pull request integration：[Run 100 / 50286293227](https://github.com/o0yangsun/lerobot_h723/actions/runs/50286293227) success。
+- 两个 firmware review 分支的 100,000 packet 并发压力测试均通过。
+- 新增 actual vehicle CDC callback/queue → offline watchdog adapter 测试：坏 checksum 不刷新有效期、timeout 保留最后有效 payload、overflow 推进 epoch、旧 epoch 被拒绝、显式 rearm 后才接受新会话目标、标记为 cache replay 的输入不刷新 watchdog。
+- Python/C 双向协议、candidate parser、transactional pipeline、车辆 0x21 和主臂 0x61 CDC stream characterization 均通过。
+
+Hardware-free checks 的 selftests 与 package job 已通过；upstream-smoke 是 continue-on-error advisory job，不作为主线阻塞门禁。
+
+### 当前边界与未解决事项
+
+1. watchdog adapter 仍是 host-only 模型，没有接入 TransmissionTask 或电机控制任务；测试中的 200 ms 是 fixture，不是已批准的部署阈值。
+2. 现有 wire frame 没有 session ID/sequence。设备端 epoch 能隔离旧队列事件，但不能辨别主机重连后用新 USB 到达时间重新发送的旧 payload 与真正新目标。
+3. SerialLink 重连时清空输入/输出缓存，失败则拒绝建立新会话；Python lifecycle tests 检查断开后不重放旧 action，必须先取得新观测。但这不能替代 wire-level 身份。
+4. 原始 vla 分支没有更新；review 分支的 build/test 通过不代表原始固件已部署或真机通过。
+5. PR #2 仍为 open Draft；没有合并、烧录或执行电机动作。电机参数、限位和控制策略均未修改。
+
+下一阶段在协议兼容性和超时/重新授权策略获得明确决定前，继续限于静态审查和 host-only 验证。

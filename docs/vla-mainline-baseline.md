@@ -8,9 +8,9 @@
 
 | 仓库 | 原始 VLA 分支 | VLA 分支提交 | 独立审查分支 | 审查分支提交 | 分支关系 |
 | --- | --- | --- | --- | --- | --- |
-| lerobot_h723 | main | e08e9867dca42479e4b22d1e368f84070b020303 | review/latest-protocol | 3e3252a7d1ebee3f296ab6bfc1472e9d2cf8f948 | review 比 main 超前 168 个提交 |
-| Engineering_Robot_H723_ | vla | 2d8c1405bae271522f3c9a23014d2ca9d48fe50a | review/pc-command-watchdog | 5752bfb3c5aef1bb400ff7eab5bd0163f36ed786 | review 比 vla 超前 45 个提交 |
-| UserController | vla | a7dad8c42ce23d5ddc36e5f7c7dee30d9c15a304 | review/wire-regression | 99b136545632da3f9cf8de54bc964257a46ae611 | review 比 vla 超前 37 个提交 |
+| lerobot_h723 | main | e08e9867dca42479e4b22d1e368f84070b020303 | review/latest-protocol | 301573dcf036dd549becb4d1d949ffddf41d301b | review 比 main 超前 177 个提交 |
+| Engineering_Robot_H723_ | vla | 2d8c1405bae271522f3c9a23014d2ca9d48fe50a | review/pc-command-watchdog | 12cff358a2ef9f5a2885f895806a86bfcdabfffb | review 比 vla 超前 49 个提交 |
+| UserController | vla | a7dad8c42ce23d5ddc36e5f7c7dee30d9c15a304 | review/wire-regression | f174eee26208a2ef2e09fa1edd89552a4b874ffa | review 比 vla 超前 41 个提交 |
 
 Engineering_Robot_H723_ 的 main 与 vla 已分叉（main 有 7 个独有提交，vla 有 4 个独有提交）。本轮以明确的 `vla` 为 VLA 固件基线，不将 main 合并进来。UserController 的 vla 是 main 的后继分支。lerobot_h723 的 PR #2 仍为 Draft、未合并。
 
@@ -41,13 +41,13 @@ EnginerrUp 的检出和兼容性测试已从 VLA 三仓库门禁中移除。其 
 
 ## 4. 两块固件当前 USB CDC 接收路径（源码事实）
 
-原始 `vla` 分支的车辆和主臂都曾使用单槽 mailbox；本轮只在车辆独立审查分支落实了接收队列候选，原始 `vla` 与主臂审查分支尚未改动。
+原始 `vla` 分支的车辆和主臂都曾使用单槽 mailbox；本轮在车辆和主臂独立审查分支落实了接收队列候选；原始两个 `vla` 分支均未改动。
 
 USB 初始化将 PCD speed 配置为 `PCD_SPEED_FULL`；CDC FS OUT packet size 为 64 字节。应用 buffer 的 2048 字节大小并不表示单次回调能保存多包事件。USB OUT 回调由 `USBD_CDC_DataOut` 同步调用；OTG_HS IRQ handler 调用 `HAL_PCD_IRQHandler`。IRQ priority 为 5，FreeRTOS `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` 也是 5。本轮车辆队列采用 lock-free C11 SPSC 原子索引，不在 ISR 中调用 FreeRTOS API；任务在处理故障/事件边界时短暂屏蔽 USB IRQ。
 
 ### 4.1 从臂消费端：review 分支已接入候选队列
 
-车辆审查分支 `5752bfb` 新增 `USB_DEVICE/App/usb_cdc_rx_queue.h`：
+车辆审查分支 `12cff358` 新增 `USB_DEVICE/App/usb_cdc_rx_queue.h`：
 - 每个事件保存接收 tick、transport epoch、长度和最多 64 字节数据；
 - 环形队列深度 32，保留一个空槽区分满/空，因此可用容量为 31 个 CDC OUT packet；
 - USB ISR 只复制当前包并发布 head；队列满或长度异常时置 fault latch，不覆盖未消费事件；
@@ -61,7 +61,7 @@ task 在弹出事件后再次检查 reset/overflow latch，并在单个事件的
 
 ### 4.2 主臂消费端：review 分支已接入候选队列
 
-主臂审查分支 `99b1365` 同样使用 `usb_cdc_rx_queue.h`：USB ISR 将每个 OUT packet 复制为独立事件，`usb_pc_service()` 在任务上下文 drain queue，`usb_pc_rx_stream_feed()` 重组完整帧后才调用原有 `usb_pc_handle_rx()`。0x61 目标帧的 freshness 时间戳使用完整帧首字节的到达 tick，而不是任务延迟处理时的 HAL tick；校验失败或长度错误不会更新目标有效期。
+主臂审查分支 `f174eee2` 同样使用 `usb_cdc_rx_queue.h`：USB ISR 将每个 OUT packet 复制为独立事件，`usb_pc_service()` 在任务上下文 drain queue，`usb_pc_rx_stream_feed()` 重组完整帧后才调用原有 `usb_pc_handle_rx()`。0x61 目标帧的 freshness 时间戳使用完整帧首字节的到达 tick，而不是任务延迟处理时的 HAL tick；校验失败或长度错误不会更新目标有效期。
 
 USB reset/disconnect 或队列 overflow 会 flush queue 和 partial frame、推进本地 epoch；最后已接受的 `usb_pc_target_deg` 不被清零。现有 leader 200ms stale-target guard 仍负责停止后续舵机写入，但这不是新增的完整 transport session/watchdog 状态机。
 
@@ -75,11 +75,20 @@ USB reset/disconnect 或队列 overflow 会 flush queue 和 partial frame、推�
 
 ## 6. 下一步无硬件工作
 
-1. 将车辆和主臂 queue/stream 候选的 host 测试扩展到所有接收 ID 和边界条件，特别是多帧粘包、坏 checksum、非法长度、队列满、reset/断开并发。
-2. 将车辆队列事件的 tick/epoch 接入现有离线 timeout 状态机，先验证无效帧、旧 partial frame 和 overflow 不能刷新有效期；保持最后有效 payload，不改变下游电机行为。
-3. 审查 Python LeRobot 端断连/重连流程，确认关闭旧串口、flush 输入输出缓存、清空旧 action，并且只在新观测后发送新目标。
-4. reconnect 防旧目标仍有 wire-level 限制：现有帧没有 session ID/sequence。USB reset 能清除设备端队列，但不能识别主机重连后主动重发的旧目标；若 Python flush 仍不足，需要你确认是否增加握手/会话标识。
-5. 在超时阈值、队列 overflow 后重新授权策略和断流期间下游控制策略得到确认之前，不将候选状态机接入电机控制任务；真机验证前停止。
+### 已完成的 host-only 验证
+
+1. 两端真实 CDC callback/queue 已覆盖 packet ownership、队列满、overflow/reset、epoch fencing、ZLP；两个实际 SPSC 队列分别通过 100,000 个并发 packet snapshots 压力测试。
+2. VLA candidate parser 覆盖五类消息 ID（0x21、0x61、0x62、0x63、0x64）、signed bounds 和 121 个损坏/截断/effort 边界用例；transactional pipeline 覆盖 93 个 split boundaries、oldest-fragment 时间、atomic batch 和 fault fencing。
+3. 车辆实际 task parser 的 CDC characterization 覆盖 0x21 split/coalesced 接收、坏 checksum 不替换最后有效目标、USB reset 清除 partial frame；主臂生产 stream parser 覆盖 0x61 split/coalesced、首字节 freshness、CRC rejection 和 reset fencing。
+4. 车辆真实 CDC callback/queue 的 tick/epoch 已接入离线 watchdog adapter 测试：无效 checksum 不刷新、超时保留最后有效 payload、overflow epoch 隔离、旧 epoch 拒绝、显式 rearm 后接受新会话目标。
+5. Python reconnect/lifecycle 已审查：新会话清空串口 RX/TX buffer 和 parser 状态；flush 失败则 fail closed；旧 action 不会在新观测到达前重放。Push/PR selftests 与 package 检查均通过。
+
+### 仍需决定或验证
+
+1. **协议兼容性决策**：现有帧没有 session ID/sequence。是保持现有 wire contract，依赖 Python flush + 设备端 epoch/显式 rearm；还是增加 session ID/sequence 握手？增加字段会影响两端固件、Python parser 和旧版本兼容性，不擅自实施。
+2. **超时与重新授权策略**：review watchdog 的 200 ms 仅是测试 fixture；需要确认最终阈值、overflow/reset 后的授权条件及断流期间下游如何处理。未确认前不接入生产控制任务。
+3. **真机验证**：USB 拔插、Reset、队列压力、FreeRTOS 抢占、真实传输速率和恢复行为仍需受控硬件验证；未完成前不宣称真机通过。
+4. 继续保持 main / 原始 vla 不变，不修改电机参数、软限位、机械零点或控制策略，不烧录、不合并 PR。
 
 ## 7. 未执行项目
 
@@ -124,3 +133,13 @@ USB reset/disconnect 或队列 overflow 会 flush queue 和 partial frame、推�
 首次 CI 失败是测试脚本的函数提取器命中了 C 函数前置声明，导致 host harness 错误地包含了任务入口；已改为只匹配函数定义，并在上述 push 与 PR 两组 CI 中重新通过。该失败是测试夹具问题，不是固件源码编译失败。
 
 本轮在 lerobot_h723 审查分支只修改了 CI 范围、测试和审查文档；没有改动两个固件仓库的任何文件。
+
+
+## 10. 2026-12-18 最新 review 分支与 CI 复验
+
+当前 review HEAD 与相对原始基线的提交数已更新，具体版本和 CI run 见 docs/three-repo-regression.md 第 10 节。当前 lerobot_h723 PR #2 的 HEAD 为 301573dcf036dd549becb4d1d949ffddf41d301b，状态仍为 open Draft、未合并。
+
+最新 push 与 PR integration 分别为 [50286286181](https://github.com/o0yangsun/lerobot_h723/actions/runs/50286286181) 和 [50286293227](https://github.com/o0yangsun/lerobot_h723/actions/runs/50286293227)，均 success。两个固件 review 分支的 Host 和 Debug/Release cross-build 均 success。Hardware-free selftests 与 package job success；upstream-smoke 为 advisory，不是阻塞门禁。
+
+本轮新增的 CDC queue → offline watchdog bridge 只验证 host 模型与实际队列事件元数据之间的契约，不是生产 watchdog 集成。现有 wire contract 无 session ID/sequence；主机重新连接后主动重发旧 payload，设备端无法仅凭旧帧内容判断它是旧目标。该协议兼容性问题与超时/重新授权策略必须在任何生产集成前单独决策。
+
