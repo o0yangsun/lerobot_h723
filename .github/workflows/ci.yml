@@ -23,6 +23,7 @@ jobs:
       - run: python examples/selftest_reverse_feedback.py
       - run: python examples/selftest_direct_leader_guards.py
       - run: python examples/selftest_authority_model.py
+      - run: python examples/selftest_serial_transport.py
       - run: python examples/selftest_protocol.py
       - run: python examples/selftest_middleware.py
       - run: python examples/selftest_safety_guards.py
