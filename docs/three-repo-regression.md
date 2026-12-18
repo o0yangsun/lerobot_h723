@@ -204,9 +204,9 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 
 | 仓库 | Review 分支 | HEAD | 相对原始分支 |
 | --- | --- | --- | --- |
-| lerobot_h723 | review/latest-protocol | [86db948](https://github.com/o0yangsun/lerobot_h723/commit/86db948d9ec152c6e955aea806b78f8571b2d4c9) | main ahead 192 |
+| lerobot_h723 | review/latest-protocol | [24baec5](https://github.com/o0yangsun/lerobot_h723/commit/24baec5533f5c40df7fabd38086165b4f6386bb7) | main ahead 198 |
 | Engineering_Robot_H723_ | review/pc-command-watchdog | [d748492](https://github.com/o0yangsun/Engineering_Robot_H723_/commit/d7484926df6c74e4757c4031ce8a5aec50d1ce85) | vla ahead 51 |
-| UserController | review/wire-regression | [3131d18](https://github.com/o0yangsun/UserController/commit/3131d1801825a509624ecd8ce919f1a1e7380d5d) | vla ahead 46 |
+| UserController | review/wire-regression | [0ff4d64](https://github.com/o0yangsun/UserController/commit/0ff4d64f66dc04091df65ef1c0ce684f574edcee) | vla ahead 47 |
 
 ### 新增端到端测试
 
@@ -231,8 +231,8 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 - 主臂 0x61 目标帧：34 个非空拆分边界全部通过。
 - 每个切分位置均验证：旧帧前缀进入生产 parser 后触发 DTR close；queue 和 parser partial state 被清理；reopen 后只注入旧后缀不能更新最后有效目标；再次清理后新完整目标能被接受。
 - 这覆盖 SOF/header/length/payload/checksum 周围的所有切分点，而不是只选取一个固定 offset。两端在每个 case 中都检查最后有效目标保留。
-- 主臂测试提交：[3131d18](https://github.com/o0yangsun/UserController/commit/3131d1801825a509624ecd8ce919f1a1e7380d5d)，Host：[50295068158](https://github.com/o0yangsun/UserController/actions/runs/50295068158) success；Debug/Release：[50295067976](https://github.com/o0yangsun/UserController/actions/runs/50295067976) success。
-- 三仓库集成（Python 代码/测试基线 86db948）：Push [50295178387](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295178387) success；PR [50295182769](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295182769) success。日志明确记录 vehicle 32/32、leader 34/34 split boundaries PASS。
+- 主臂测试提交：[0ff4d64](https://github.com/o0yangsun/UserController/commit/0ff4d64f66dc04091df65ef1c0ce684f574edcee)，Host：[50295068158](https://github.com/o0yangsun/UserController/actions/runs/50295068158) success；Debug/Release：[50295067976](https://github.com/o0yangsun/UserController/actions/runs/50295067976) success。
+- 三仓库集成（Python 代码/测试基线 24baec5）：Push [50295178387](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295178387) success；PR [50295182769](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295182769) success。日志明确记录 vehicle 32/32、leader 34/34 split boundaries PASS。
 - Hardware-free Push [50295178352](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295178352)：selftests 与 package success，upstream-smoke 为 advisory；PR [50295182711](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295182711) 的 selftests 已通过，package 与 advisory job 当时仍在运行。
 
 结论：在 Host harness 中，DTR 清理对车辆与主臂生产解析器的所有帧切分位置均通过；这不替代真机 USB CDC / FreeRTOS 中断抢占和机械安全测试。
@@ -253,8 +253,10 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 - 生产代码 usb_pc_write_timeout_ms 当前默认 200 ms。usb_pc_service() 在目标帧龄超过该值时结束堵转判定轮次；usb_pc_arm_write_apply() 超时后拒绝继续发送新的舵机目标写入。
 - 这个 stale-target timeout 本身不是“立即原位保持”：STS3215 仍可能继续执行内部已接收的最后一个 goal。
 - 立即把目标改为当前位置并清除目标有效标志的是显式 0x63 HOLD 路径 usb_pc_arm_hold_now()；DTR reset 当前不会合成或调用 0x63。
-- 源码：[200 ms timeout 与 service](https://github.com/o0yangsun/UserController/blob/3131d1801825a509624ecd8ce919f1a1e7380d5d/User/Module/Usb_Pc/usb_pc_link.c#L566-L579)、[write_apply stale gate](https://github.com/o0yangsun/UserController/blob/3131d1801825a509624ecd8ce919f1a1e7380d5d/User/Module/Usb_Pc/usb_pc_link.c#L596-L621)、[显式 HOLD](https://github.com/o0yangsun/UserController/blob/3131d1801825a509624ecd8ce919f1a1e7380d5d/User/Module/Usb_Pc/usb_pc_link.c#L887-L939)。
+- 源码：[200 ms timeout 与 service](https://github.com/o0yangsun/UserController/blob/0ff4d64f66dc04091df65ef1c0ce684f574edcee/User/Module/Usb_Pc/usb_pc_link.c#L566-L579)、[write_apply stale gate](https://github.com/o0yangsun/UserController/blob/0ff4d64f66dc04091df65ef1c0ce684f574edcee/User/Module/Usb_Pc/usb_pc_link.c#L596-L621)、[显式 HOLD](https://github.com/o0yangsun/UserController/blob/0ff4d64f66dc04091df65ef1c0ce684f574edcee/User/Module/Usb_Pc/usb_pc_link.c#L887-L939)。
 
 ### 当前结论
 
 DTR 是 USB CDC 接收会话边界，不是急停或安全停机命令。车辆端按既定语义保持最后有效目标；主臂端 200 ms timeout 停止后续目标写入，但不等同于主动将目标改为当前位置。若未来希望“断流后立即原位保持”，必须单独评审是否在 DTR close/reset 时触发 0x63、车辆端是否采用不同策略，以及超时阈值；本轮不擅自改变这两端既有语义。
+
+补充验证（leader review commit 0ff4d64）：生产 stream harness 在 DTR close/open 后明确断言最后有效目标仍保留、usb_pc_target_flag 仍为 1，且没有隐式产生 0x63 HOLD 请求（usb_pc_hold_req 仍为 0）。该测试通过：[Leader wire review 50295953557](https://github.com/o0yangsun/UserController/actions/runs/50295953557)。这证明 DTR 只重置接收会话，不会替代既有 200 ms stale-target gate 或显式 HOLD 命令。
