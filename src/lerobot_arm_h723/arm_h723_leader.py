@@ -326,7 +326,7 @@ class ArmH723Leader(Teleoperator):
 
     # ------------------------------------------------------------------ 生命周期
     def connect(self, calibrate: bool = True) -> None:
-        if self.is_connected:
+        if self.link is not None:
             raise DeviceAlreadyConnectedError(f"{self} 已连接")
 
         if self.config.home_on_connect:
@@ -336,48 +336,64 @@ class ArmH723Leader(Teleoperator):
         self.last_frame_mono = 0.0
         self.last_locked = -1
         self._stale_since = None
-        self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
-        self.configure()
-
-        # 等第一帧：能收到 0x60 才说明"板子在跑 + 协议对得上"
-        deadline = time.perf_counter() + self.config.connect_timeout_s
-        while time.perf_counter() < deadline:
-            if self.link.latest(ID_LEADER_UP) is not None:
-                break
-            time.sleep(0.05)
-
-        if self.link.latest(ID_LEADER_UP) is None:
-            logger.warning(
-                "%s 已打开 %s，但 %.1fs 内没收到 0x60 帧。请检查：① 主臂板 USB 是否插在本机 "
-                "② 串口号是否填对 ③ 板子是否在跑（AlgorithmTask 里是否调用了 usb_pc_service()）",
-                self,
-                self.config.port,
-                self.config.connect_timeout_s,
-            )
-        else:
-            logger.info(
-                "%s 已连接（%.1f Hz 上报，%d 路）",
-                self,
-                self.link.rx_hz(ID_LEADER_UP),
-                len(self.joint_names),
-            )
-
-        # ★ 2026-10-17：把"连接那一刻的姿态"记成**回巢巢位**。
-        #   语义 = "第一条 episode 开始时手臂所在的位置"（lerobot-record 启动时就连主臂，
-        #   到第 0 条开录只差 1~2 秒），这就是用户要求的"统一每条数据的起点"。
-        #   ⚠️ 不用"上电零点"：`use_mid_cal` 让上电姿态恒为 0，但上电可能发生在采集准备之前，
-        #      两者对不上；而且上电零点事后无法反推。
-        self.home_nest_deg: list[float] | None = None
+        self._torque_enabled = False
+        self._last_action = dict.fromkeys(self.action_features,0.0)
+        self._last_measured = dict.fromkeys(self.action_features,0.0)
+        self._last_gripper_rad = 0.0
+        self.home_nest_deg = None
+        self.nest_ok = False
         try:
-            self.capture_nest()
-        except Exception as e:              # noqa: BLE001
-            logger.warning("%s 记录巢位失败（回巢将不可用）：%s", self, e)
+            self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
+            self.configure()
 
-        # ★ 连接后按需把主臂送回零点。
-        #   默认关闭（`home_on_connect = False`）—— 它会自己发 0x62 打开扭矩，
-        #   绕过"给主臂上电是人为动作"那道闸门，必须是显式选择。详见配置项注释。
-        #   放在"已连上"之后：确保 0x60 在流，`home()` 读得到现场。
-        # Automatic home is rejected before opening the link on this review branch.
+            # 等第一帧：能收到 0x60 才说明"板子在跑 + 协议对得上"
+            deadline = time.perf_counter() + self.config.connect_timeout_s
+            while time.perf_counter() < deadline:
+                if self.link.latest(ID_LEADER_UP) is not None:
+                    break
+                time.sleep(0.05)
+
+            if self.link.latest(ID_LEADER_UP) is None:
+                logger.warning(
+                    "%s 已打开 %s，但 %.1fs 内没收到 0x60 帧。请检查：① 主臂板 USB 是否插在本机 "
+                    "② 串口号是否填对 ③ 板子是否在跑（AlgorithmTask 里是否调用了 usb_pc_service()）",
+                    self,
+                    self.config.port,
+                    self.config.connect_timeout_s,
+                )
+            else:
+                logger.info(
+                    "%s 已连接（%.1f Hz 上报，%d 路）",
+                    self,
+                    self.link.rx_hz(ID_LEADER_UP),
+                    len(self.joint_names),
+                )
+
+            # ★ 2026-10-17：把"连接那一刻的姿态"记成**回巢巢位**。
+            #   语义 = "第一条 episode 开始时手臂所在的位置"（lerobot-record 启动时就连主臂，
+            #   到第 0 条开录只差 1~2 秒），这就是用户要求的"统一每条数据的起点"。
+            #   ⚠️ 不用"上电零点"：`use_mid_cal` 让上电姿态恒为 0，但上电可能发生在采集准备之前，
+            #      两者对不上；而且上电零点事后无法反推。
+            self.home_nest_deg: list[float] | None = None
+            try:
+                self.capture_nest()
+            except Exception as e:              # noqa: BLE001
+                logger.warning("%s 记录巢位失败（回巢将不可用）：%s", self, e)
+
+            # ★ 连接后按需把主臂送回零点。
+            #   默认关闭（`home_on_connect = False`）—— 它会自己发 0x62 打开扭矩，
+            #   绕过"给主臂上电是人为动作"那道闸门，必须是显式选择。详见配置项注释。
+            #   放在"已连上"之后：确保 0x60 在流，`home()` 读得到现场。
+            # Automatic home is rejected before opening the link on this review branch.
+            if not self.link.is_open:
+                raise OSError("Serial transport fault during connection")
+        except BaseException:
+            # Rollback only: never invoke motion/hold/enable cleanup.
+            try:
+                self._release_resources()
+            except Exception:
+                logger.exception("%s startup rollback incomplete; explicit cleanup required", self)
+            raise
 
     # ------------------------------------------------------------- 回巢巢位
     def _nest_plausible(self, pose: list[float] | None) -> tuple[bool, str]:
@@ -521,6 +537,12 @@ class ArmH723Leader(Teleoperator):
         # 固件那边所有参数都在板上（volatile，可在线调），PC 侧没有要写的东西。
         pass
 
+    def _release_resources(self) -> None:
+        if self.link is not None:
+            self.link.close()
+            self.link = None
+        self._torque_enabled = False
+
     def disconnect(self) -> None:
         if self._trace_fp is not None:
             try:
@@ -553,9 +575,7 @@ class ArmH723Leader(Teleoperator):
         elif self._torque_enabled:
             logger.info("%s disconnect：按配置保持锁定（release_torque_on_disconnect=False）", self)
 
-        self.link.close()
-        self.link = None
-        self._torque_enabled = False
+        self._release_resources()
         logger.info("%s 已断开", self)
 
     # ------------------------------------------------------------------ 读
