@@ -556,7 +556,7 @@ class SerialLink:
         self._ser = None
         for attempt in range(4):
             try:
-                self._ser = serial.Serial(port=port, baudrate=baudrate, timeout=0.05)
+                self._ser = serial.Serial(port=port, baudrate=baudrate, timeout=0.05, write_timeout=0.5)
                 break
             except Exception as e:  # noqa: BLE001
                 last_err = e
@@ -574,6 +574,8 @@ class SerialLink:
         self._lock = threading.Lock()
         self._tx_lock = threading.Lock()
         self._stop = threading.Event()
+        self._fault_reason: str | None = None
+        self._closed = False
 
         self._latest: dict[int, tuple[float, bytes]] = {}
         self._arrivals: dict[int, deque] = {}
@@ -585,30 +587,50 @@ class SerialLink:
         self._thread.start()
 
     # ---------------- 收 ----------------
+    def _invalidate(self, reason: str | None = None) -> None:
+        # Never resurrect a faulted session from a later RX event.
+        with self._lock:
+            if reason is not None and self._fault_reason is None:
+                self._fault_reason = reason
+            self._stop.set()
+            self._latest.clear()
+            self._arrivals.clear()
+
+    @property
+    def fault_reason(self) -> str | None:
+        with self._lock:
+            return self._fault_reason
+
     def _rx_loop(self) -> None:
         while not self._stop.is_set():
             try:
+                if not self._ser.is_open:
+                    raise OSError("serial port closed")
                 waiting = self._ser.in_waiting
-                chunk = self._ser.read(waiting if waiting > 0 else 1)
+                chunk = self._ser.read(min(waiting, 4096) if waiting > 0 else 1)
+                # Host read completion time, NOT actual USB/sensor arrival time.
+                now = time.perf_counter()
+                if not chunk:
+                    continue
+                frames = self.parser.feed(chunk)
+                with self._lock:
+                    if self._stop.is_set():
+                        break
+                    for nid,data in frames:
+                        self._latest[nid] = (now,data)
+                        self._arrivals.setdefault(nid,deque(maxlen=64)).append(now)
+                        self.rx_frames += 1
             except Exception as e:  # noqa: BLE001
                 if not self._stop.is_set():
-                    logger.warning("[%s] 读串口异常：%s", self.name, e)
-                    time.sleep(0.1)
-                continue
-
-            if not chunk:
-                continue
-
-            for nid, data in self.parser.feed(chunk):
-                now = time.perf_counter()
-                with self._lock:
-                    self._latest[nid] = (now, data)
-                    self._arrivals.setdefault(nid, deque(maxlen=64)).append(now)
-                self.rx_frames += 1
+                    logger.warning("[%s] receive fault: %s",self.name,e)
+                    self._invalidate(f"RX: {e}")
+                break
 
     def latest(self, nid: int) -> tuple[float, bytes] | None:
-        """返回 (帧到达时刻 perf_counter, 数据段)；没有收到过则 None。"""
+        """Host read-completion timestamp and payload, only while healthy."""
         with self._lock:
+            if self._stop.is_set() or not self._ser.is_open:
+                return None
             return self._latest.get(nid)
 
     def latest_age_s(self, nid: int) -> float | None:
@@ -641,27 +663,43 @@ class SerialLink:
 
     # ---------------- 发 ----------------
     def send(self, frame: bytes) -> None:
+        # Single write attempt only. A short/failed write can have delivered
+        # some or all bytes: never automatically retry an ambiguous command.
         with self._tx_lock:
-            self._ser.write(frame)
-            # USB CDC 无硬件流控，flush 只是把数据交给驱动，代价很小；
-            # 不 flush 也能工作，但早失败早发现更有价值。
+            if not self.is_open:
+                raise OSError(f"{self.name}: link closed or faulted")
             try:
-                self._ser.flush()
-            except Exception:  # noqa: BLE001
-                pass
-        self.tx_frames += 1
-        self.tx_bytes += len(frame)
+                written = self._ser.write(frame)
+                if type(written) is not int or written != len(frame):
+                    raise OSError(f"short serial write: {written!r}/{len(frame)}")
+            except Exception as e:
+                self._invalidate(f"TX: {e}")
+                raise OSError(f"{self.name}: uncertain serial delivery; session faulted") from e
+            # No flush: driver drain is not device acknowledgement and may
+            # block independently of pyserial write_timeout.
+            with self._lock:
+                if self._stop.is_set() or not self._ser.is_open:
+                    raise OSError(f"{self.name}: session ended during write; delivery uncertain")
+                self.tx_frames += 1
+                self.tx_bytes += len(frame)
 
     # ---------------- 收尾 ----------------
     def close(self) -> None:
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=0.5)
-        try:
-            self._ser.close()
-        except Exception:  # noqa: BLE001
-            pass
+        # Revoke queued writers immediately, then serialize physical close
+        # against the already-admitted write. Cannot retract in-flight bytes.
+        self._invalidate()
+        with self._tx_lock:
+            if self._closed:
+                return
+            if self._thread.is_alive() and self._thread is not threading.current_thread():
+                self._thread.join(timeout=0.5)
+            try:
+                self._ser.close()
+            except Exception as e:
+                self._invalidate(f"close: {e}")
+                raise OSError(f"{self.name}: serial close failed") from e
+            self._closed = True
 
     @property
     def is_open(self) -> bool:
-        return bool(getattr(self._ser, "is_open", False))
+        return not self._stop.is_set() and bool(getattr(self._ser,"is_open",False))
