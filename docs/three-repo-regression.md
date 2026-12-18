@@ -149,9 +149,9 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 
 本节覆盖前文固定版本表中的旧 review SHA。三个仓库当前审查分支 HEAD 已同步为：
 
-| 仓库 | 审查分支 | 当前 HEAD | 相对原始基线 |
+| 仓库 | 审查分支 | 已验证代码/测试基线 | 相对原始基线（代码/测试） |
 | --- | --- | --- | --- |
-| lerobot_h723 | review/latest-protocol | 301573dcf036dd549becb4d1d949ffddf41d301b | main ahead 177 |
+| lerobot_h723 | review/latest-protocol | 301573dcf036dd549becb4d1d949ffddf41d301b（其后仅 docs-only 更新） | main ahead 177 |
 | Engineering_Robot_H723_ | review/pc-command-watchdog | 12cff358a2ef9f5a2885f895806a86bfcdabfffb | vla ahead 49 |
 | UserController | review/wire-regression | f174eee26208a2ef2e09fa1edd89552a4b874ffa | vla ahead 41 |
 

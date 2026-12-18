@@ -6,7 +6,7 @@
 
 ## 1. 三仓库分支基线
 
-| 仓库 | 原始 VLA 分支 | VLA 分支提交 | 独立审查分支 | 审查分支提交 | 分支关系 |
+| 仓库 | 原始 VLA 分支 | VLA 分支提交 | 独立审查分支 | 已验证审查代码/测试基线 | 分支关系 |
 | --- | --- | --- | --- | --- | --- |
 | lerobot_h723 | main | e08e9867dca42479e4b22d1e368f84070b020303 | review/latest-protocol | 301573dcf036dd549becb4d1d949ffddf41d301b | review 比 main 超前 177 个提交 |
 | Engineering_Robot_H723_ | vla | 2d8c1405bae271522f3c9a23014d2ca9d48fe50a | review/pc-command-watchdog | 12cff358a2ef9f5a2885f895806a86bfcdabfffb | review 比 vla 超前 49 个提交 |
@@ -137,7 +137,7 @@ USB reset/disconnect 或队列 overflow 会 flush queue 和 partial frame、推�
 
 ## 10. 2026-12-18 最新 review 分支与 CI 复验
 
-当前 review HEAD 与相对原始基线的提交数已更新，具体版本和 CI run 见 docs/three-repo-regression.md 第 10 节。当前 lerobot_h723 PR #2 的 HEAD 为 301573dcf036dd549becb4d1d949ffddf41d301b，状态仍为 open Draft、未合并。
+当前 review HEAD 与相对原始基线的提交数已更新，具体版本和 CI run 见 docs/three-repo-regression.md 第 10 节。lerobot_h723 的已验证代码/测试基线为 301573dcf036dd549becb4d1d949ffddf41d301b；其后提交仅更新审查文档，不改变代码或测试。PR #2 仍为 open Draft、未合并。
 
 最新 push 与 PR integration 分别为 [50286286181](https://github.com/o0yangsun/lerobot_h723/actions/runs/50286286181) 和 [50286293227](https://github.com/o0yangsun/lerobot_h723/actions/runs/50286293227)，均 success。两个固件 review 分支的 Host 和 Debug/Release cross-build 均 success。Hardware-free selftests 与 package job success；upstream-smoke 为 advisory，不是阻塞门禁。
 
