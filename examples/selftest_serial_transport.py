@@ -116,5 +116,46 @@ for t in (a,b,c): t.join(3); assert not t.is_alive()
 check(not p.overlap,"close serialized with in-flight write")
 check(len(p.writes)==1,"queued write rejected on close")
 check(not l.is_open and l.latest(ID_LEADER_UP) is None,"concurrent close final state")
+# Concurrent healthy sends: every frame is one nonoverlapping driver write.
+l,p=make()
+frames=[build_frame(ID_LEADER_UP,bytes([i])) for i in range(32)]
+barrier=threading.Barrier(4)
+failures=[]
+def batch(k):
+    try:
+        barrier.wait(2)
+        for frame in frames[k::4]: l.send(frame)
+    except Exception as e: failures.append(str(e))
+threads=[threading.Thread(target=batch,args=(k,)) for k in range(4)]
+for t in threads: t.start()
+for t in threads: t.join(3); assert not t.is_alive()
+check(not failures and not p.overlap and sorted(p.writes)==sorted(frames),"32 concurrent healthy frames intact")
+check(l.tx_frames==32 and l.tx_bytes==sum(map(len,frames)),"concurrent counters")
+l.close()
+
+# A parser exception must invalidate the whole link, not leave a dead
+# reader with a seemingly healthy descriptor and a cached observation.
+l,p=make()
+p.rx.extend(FRAME)
+assert wait_for(lambda:l.latest(ID_LEADER_UP) is not None)
+def broken_parser(chunk): raise RuntimeError("parser fault")
+l.parser.feed=broken_parser
+p.rx.extend(FRAME)
+check(wait_for(lambda:not l.is_open),"parser fault latches")
+check(l.latest(ID_LEADER_UP) is None and l.fault_reason.startswith("RX:"),"parser fault clears feedback")
+check(rejected(lambda:l.send(FRAME)) and not p.writes,"parser fault blocks TX")
+l.close()
+
+# RX failure while write is already in flight: delivery is ambiguous,
+# not retractable. Do not count success or permit further writes.
+l,p=make();p.mode="block";out=[]
+a=threading.Thread(target=send);a.start();assert p.enter.wait(1)
+p.rx_fail=True
+assert wait_for(lambda:not l.is_open)
+p.release.set();a.join(3);assert not a.is_alive()
+check(out==["rejected"] and l.tx_frames==0,"RX fault during TX reports uncertainty")
+check(rejected(lambda:l.send(FRAME)) and len(p.writes)==1,"faulted in-flight write not repeated")
+l.close()
+
 print(f"serial transport: {checks} checks passed; failures={errors}")
 assert not errors,errors
