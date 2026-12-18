@@ -568,10 +568,20 @@ class SerialLink:
         if self._ser is None:
             raise RuntimeError(f"打开 {port} 失败（重试 4 次）：{last_err}")
         try:
+            # A new transport session must not inherit feedback or command bytes
+            # buffered by the previous session. If either flush cannot be
+            # guaranteed, fail closed instead of silently re-stamping stale RX
+            # data or replaying queued TX bytes as a fresh session.
             self._ser.reset_input_buffer()
             self._ser.reset_output_buffer()
-        except Exception:  # noqa: BLE001 - 某些驱动不支持这两个 ioctl，无害
-            pass
+        except Exception as e:  # noqa: BLE001
+            try:
+                self._ser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise OSError(
+                f"{self.name}: cannot clear serial RX/TX buffers; refusing new session"
+            ) from e
 
         self.parser = FrameParser()
         self._lock = threading.Lock()
