@@ -17,8 +17,8 @@ from lerobot_arm_h723.arm_h723_leader import ArmH723Leader, ArmH723LeaderConfig
 from lerobot_arm_h723.arm_h723_follower import ArmH723Follower, ArmH723FollowerConfig
 from lerobot.utils.errors import DeviceNotConnectedError
 
-CAR_SHA="5534bc32bf1140a973dfd74cb620c6596e2d196b"
-LEADER_SHA="235bc7abad1b93dd4d0e9972b5727ac2b3ad24b1"
+CAR_SHA="02c115f5d87a0d773b5f610f8bda401dbaf3918c"
+LEADER_SHA="05ff06e623f7523fb7cdd74c5f8929e9168c3fb8"
 car,leader=map(Path,sys.argv[1:3])
 for path,sha in ((car,CAR_SHA),(leader,LEADER_SHA)):
     actual=subprocess.check_output(["git","-C",str(path),"rev-parse","HEAD"],text=True).strip()
@@ -122,6 +122,21 @@ size_t leader_report(const float *p,int locked,uint8_t *b) {
  sts3215_locked=(uint8_t)locked;usb_pc_send_report();memcpy(b,out,35);return 35;
 }
 """
+# Compare pure candidate decode to the actual Python encoded values
+# and the extracted C receivers, without invoking control side effects.
+candidate_src=r"""
+#include "command_candidate_review.h"
+int candidate_read(const uint8_t *p,size_t n,int32_t *angles,int *tail) {
+    command_candidate c={0};
+    if(!cand_decode(p,n,&c))return 0;
+    for(unsigned i=0;i<7;i++)angles[i]=c.angle[i];
+    tail[0]=c.kind;tail[1]=c.effort;tail[2]=c.control;tail[3]=c.process;
+    tail[4]=c.flag;tail[5]=c.code;tail[6]=c.repeat;tail[7]=c.drive;
+    return 1;
+}
+"""
+car_src+=candidate_src
+leader_src+=candidate_src
 U8=C.c_uint8
 def buf(b): return (U8*len(b)).from_buffer_copy(b)
 def floats(v): return (C.c_float*len(v))(*v)
@@ -172,6 +187,11 @@ with tempfile.TemporaryDirectory() as d:
     def read_leader():
         p=(C.c_float*7)();b.leader_read(p);return list(p)
 
+    def candidate(lib,wire):
+        lib.candidate_read.argtypes=[C.POINTER(U8),C.c_size_t,C.POINTER(C.c_int32),C.POINTER(C.c_int)]
+        p=(C.c_int32*7)(); t=(C.c_int*8)()
+        assert lib.candidate_read(buf(wire),len(wire),p,t)==1
+        return list(p),list(t)
     # C-produced uplinks -> actual Python parsers. Values are test fixtures.
     rng=random.Random(723)
     for i in range(128):
@@ -192,6 +212,8 @@ with tempfile.TemporaryDirectory() as d:
         p=[rng.uniform(-2,2) for _ in range(6)]
         effort=rng.randint(-100,100); ctrl=1; proc=i%2
         frame=F.build_frame(F.ID_FOLLOWER_TARGET,F.encode_follower_target(p,effort,ctrl,proc))
+        raw,ct=candidate(a,frame)
+        assert raw[:6]==list(struct.unpack('<6i',frame[4:28])) and ct[:4]==[0,effort,ctrl,proc]
         a.car_init()
         split=i%34
         car_feed(1,1,frame[:split]);car_feed(2,1,frame[split:])
@@ -199,12 +221,15 @@ with tempfile.TemporaryDirectory() as d:
         all_near(got,p,.000051);assert tail==[effort,ctrl,proc] and a.car_count()==1 and held()==frame
         p=[rng.uniform(-1,1) for _ in range(7)]
         frame=F.build_frame(F.ID_LEADER_TARGET,F.encode_leader_target(p,1))
+        raw,ct=candidate(b,frame)
+        assert raw==list(struct.unpack('<7i',frame[4:32])) and ct[0]==1 and ct[4]==1
         b.leader_reset()
         split=i%36
         leader_feed(1,frame[:split]);leader_feed(2,frame[split:])
         all_near(read_leader(),[math.degrees(v) for v in p],.003)
         assert b.leader_flag()==1 and b.leader_tick() in (1,2)
     print("Python downlink -> C: 128 vehicle + 128 leader targets PASS")
+    print("Pure candidate vs Python wire and actual C receiver: 256 targets PASS")
     # Actual device classes, not a replacement mapper. Current C reports
     # enter Python; Python outputs enter actual C receiver with adapter.
     for mode,angle,expected in (("binary",30,-40),("binary",0,40),
