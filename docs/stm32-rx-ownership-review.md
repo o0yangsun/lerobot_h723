@@ -33,3 +33,10 @@ Two 2048-byte slots and a 2048-byte consumer copy are experimental sizing, not s
 ## Test evidence
 
 Candidate host tests force 500 two-thread interleavings per firmware (100 each: ordinary producer refill, overflow, epoch change, age expiry, disconnect). Boundary tests include wraparound, duplicate/old epoch, invalid candidate, oversize buffer, tick expiry, source reuse and sequence exhaustion. These are bounded forced schedules, not exhaustive race proof or RTOS execution. Results are tracked in the respective review CI.
+
+
+Actual results (2026-12-18):
+- Vehicle c3c13673a2fd6753c427a9691ddd19777e61d703: [host CI](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50238687101), job 154945758942, passed.
+- Leader f0e8d688c668c95da2186c58cbba7e008592fb02: [host CI](https://github.com/o0yangsun/UserController/actions/runs/50238692537), job 154945775038, passed.
+
+Both report 500 forced pthread interleavings, 100 valid commits and 400 rejected stale leases, plus boundary assertions passed with strict warnings and UBSan. Host ABI sizes: queue 4184, snapshot 2072, candidate 44 bytes (6300 bytes combined, excluding other memory). These sizes are not measured STM32 RAM use, and the model is not linked into firmware production builds. Earlier pinned three-repo integration and Python full CI at 22d2f573eed69d34aab42d52fe9979a8cff6f23d are both confirmed passed ([joint](https://github.com/o0yangsun/lerobot_h723/actions/runs/50237779827), [Python](https://github.com/o0yangsun/lerobot_h723/actions/runs/50237779830)); their firmware pins remain the earlier baseline and are not claimed to cover the new ownership model.
