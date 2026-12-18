@@ -1,0 +1,48 @@
+name: Pinned three-repository host integration
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: python
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: o0yangsun/Engineering_Robot_H723_
+          ref: 5534bc32bf1140a973dfd74cb620c6596e2d196b
+          path: vehicle
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: o0yangsun/UserController
+          ref: 235bc7abad1b93dd4d0e9972b5727ac2b3ad24b1
+          path: leader
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy pyserial draccus
+      - name: Verify exact source revisions
+        run: |
+          git -C python rev-parse HEAD
+          git -C vehicle rev-parse HEAD
+          git -C leader rev-parse HEAD
+          cc --version
+      - name: Run pinned firmware host regressions
+        run: |
+          python vehicle/review/watchdog/test_wire_receiver.py
+          python vehicle/review/watchdog/test_rx_buffer.py
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all vehicle/review/watchdog/test_watchdog.c -o /tmp/h723-watchdog
+          /tmp/h723-watchdog
+          python leader/review/wire/test_leader_receiver.py
+          python leader/review/wire/test_rx_buffer.py
+      - name: Run cross-language integration
+        working-directory: python
+        run: python examples/selftest_three_repo_integration.py ../vehicle ../leader
