@@ -92,11 +92,13 @@ The three-repository integration harness also exercises the firmware receive pat
 
 ```bash
 git clone -b review/pc-command-watchdog https://github.com/o0yangsun/Engineering_Robot_H723_.git ../Engineering_Robot_H723_
+git -C ../Engineering_Robot_H723_ checkout d7484926df6c74e4757c4031ce8a5aec50d1ce85
 git clone -b review/wire-regression https://github.com/o0yangsun/UserController.git ../UserController
+git -C ../UserController checkout 0ff4d64f66dc04091df65ef1c0ce684f574edcee
 python examples/selftest_cdc_receive_characterization.py ../Engineering_Robot_H723_ ../UserController
 ```
 
-The script checks the exact firmware commit SHAs embedded in the test file; use those pinned revisions rather than arbitrary branch heads. The host harness verifies production-source logic, but its RTOS Topic, motor/servo I/O and hardware time sources are stubbed. It does not prove physical execution or timing.
+This Linux host harness requires Git and a C11 host compiler (`cc`). The script checks the exact firmware commit SHAs embedded in the test file; the checkout commands above pin those revisions rather than relying on moving branch heads. The host harness verifies production-source logic, but its RTOS Topic, motor/servo I/O and hardware time sources are stubbed. It does not prove physical execution or timing.
 
 ### LeRobot compatibility
 
