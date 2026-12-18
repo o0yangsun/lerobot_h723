@@ -71,7 +71,7 @@ def make_vehicle_frame(angles, effort=-12, control=1, process=0):
     return prefix + bytes((s, a))
 
 
-def vehicle_harness(callback, parser, reset_fn, feed_fn):
+def vehicle_harness(callback, control, parser, reset_fn, feed_fn):
     return r"""
 #include <stdint.h>
 #include <stddef.h>
@@ -81,6 +81,15 @@ def vehicle_harness(callback, parser, reset_fn, feed_fn):
 #include "usb_cdc_rx_queue.h"
 #define APP_RX_DATA_SIZE 2048u
 #define USBD_OK 0
+#define CDC_SEND_ENCAPSULATED_COMMAND 0x00u
+#define CDC_GET_ENCAPSULATED_RESPONSE 0x01u
+#define CDC_SET_COMM_FEATURE 0x02u
+#define CDC_GET_COMM_FEATURE 0x03u
+#define CDC_CLEAR_COMM_FEATURE 0x04u
+#define CDC_SET_LINE_CODING 0x20u
+#define CDC_GET_LINE_CODING 0x21u
+#define CDC_SET_CONTROL_LINE_STATE 0x22u
+#define CDC_SEND_BREAK 0x23u
 #define HEADER_SOF 0xFF
 #define HEAD_BUF_LEN 4u
 #define CRC_BUF_LEN 2u
@@ -103,6 +112,8 @@ uint32_t HAL_GetTick(void) { return fake_tick; }
 
 static usb_cdc_rx_queue_t s_usb_cdc_rx_queue;
 static volatile uint8_t s_usb_cdc_rx_queue_ready;
+static uint8_t s_cdc_dtr_state_known;
+static uint8_t s_cdc_dtr_asserted;
 uint8_t USB_Received_Data[APP_RX_DATA_SIZE];
 uint32_t USB_Received_Len;
 static uint8_t Rx_data[64];
@@ -128,16 +139,27 @@ void uppack_pc_cmd_chassis_data(void) {}
 void uppack_keyboard_data(void) {}
 void uppack_pc_cmd_voice_control(void) {}
 void UnpackPCData(void);
-""" + callback + "\n" + parser + "\n" + reset_fn + "\n" + feed_fn + r"""
+""" + callback + "\n" + control + "\n" + parser + "\n" + reset_fn + "\n" + feed_fn + r"""
 void test_init(void) {
     usb_cdc_rx_init(&s_usb_cdc_rx_queue);
     s_usb_cdc_rx_queue_ready = 1u;
     active_epoch = 1u;
+    s_cdc_dtr_state_known = 0u;
+    s_cdc_dtr_asserted = 0u;
     pc_rx_stream_reset();
 }
 void test_rx(const uint8_t *p, uint32_t n, uint32_t tick) {
     fake_tick = tick;
     CDC_Receive_HS((uint8_t *)p, &n);
+}
+int test_control(uint16_t state) {
+    /* STM32 CDC callback receives the full SetupReq; wValue is byte 2..3. */
+    uint8_t setup[8] = {
+        0x21u, CDC_SET_CONTROL_LINE_STATE,
+        (uint8_t)state, (uint8_t)(state >> 8),
+        0u, 0u, 0u, 0u
+    };
+    return CDC_Control_HS(CDC_SET_CONTROL_LINE_STATE, setup, 0u);
 }
 void test_mark_reset(void) {
     usb_cdc_rx_note_link_reset_isr(&s_usb_cdc_rx_queue);
@@ -166,6 +188,7 @@ void test_read_target(float *out) {
     for (unsigned i = 0; i < 6; ++i)
         out[i] = receive_pc_cmd_arm_msg_data.joint_pos[i];
 }
+uint32_t test_epoch(void) { return active_epoch; }
 """
 
 
@@ -174,6 +197,9 @@ def test_vehicle_queue_and_stream(root):
     usb = (vehicle / "USB_DEVICE/App/usbd_cdc_if.c").read_text()
     callback = extract(
         usb, "static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)"
+    )
+    control = extract(
+        usb, "static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)"
     )
     parser = "\n".join(
         extract(tx, signature)
@@ -188,8 +214,9 @@ def test_vehicle_queue_and_stream(root):
     feed_fn = extract(tx, "static void pc_rx_stream_feed(const usb_cdc_rx_event_t *event)")
     lib = compile_shared(
         root, "vehicle_actual_queue_stream",
-        vehicle_harness(callback, parser, reset_fn, feed_fn),
+        vehicle_harness(callback, control, parser, reset_fn, feed_fn),
         [vehicle / "USB_DEVICE/App"],
+        extra_flags=("-Wno-unused-parameter",),
     )
     u8 = C.c_uint8
     lib.test_init.argtypes = []
@@ -198,6 +225,8 @@ def test_vehicle_queue_and_stream(root):
     lib.test_set_target.argtypes = [C.c_float]
     lib.test_read_target.argtypes = [C.POINTER(C.c_float)]
     lib.test_mark_reset.argtypes = []
+    lib.test_control.argtypes = [C.c_uint16]
+    lib.test_epoch.restype = C.c_uint32
 
     def inject(data, tick):
         buf = (u8 * len(data)).from_buffer_copy(data)
@@ -252,6 +281,42 @@ def test_vehicle_queue_and_stream(root):
     lib.test_drain()
     assert abs(target()[0] - (-7.6543)) < 1e-6
     print("vehicle: USB reset flushes partial old frame; fresh complete frame is accepted")
+
+    # Execute the actual CDC control callback, queue and production task parser
+    # together: DTR must discard both a partial frame and a whole queued target.
+    lib.test_init()
+    lib.test_set_target(99.0)
+    assert lib.test_control(0x0001) == 0
+    lib.test_drain()
+    assert lib.test_epoch() == 2
+    inject(frame_a, 50)
+    lib.test_drain()
+    assert abs(target()[0] - 1.2345) < 1e-6
+
+    inject(frame_b[:split], 60)
+    lib.test_drain()
+    inject(frame_b, 61)  # queued but deliberately not drained
+    assert lib.test_control(0x0000) == 0
+    lib.test_drain()
+    assert lib.test_epoch() == 3
+    assert abs(target()[0] - 1.2345) < 1e-6
+
+    assert lib.test_control(0x0001) == 0
+    lib.test_drain()
+    assert lib.test_epoch() == 4
+    inject(frame_b[split:], 62)  # old suffix cannot complete the discarded frame
+    lib.test_drain()
+    assert abs(target()[0] - 1.2345) < 1e-6
+
+    assert lib.test_control(0x0001) == 0
+    assert lib.test_control(0x0003) == 0  # RTS-only change
+    lib.test_drain()
+    assert lib.test_epoch() == 4
+
+    inject(frame_b, 63)
+    lib.test_drain()
+    assert abs(target()[0] - (-7.6543)) < 1e-6
+    print("vehicle: actual CDC DTR -> queue -> production parser discards queued stale target and partial frame; fresh target accepted")
 
 
 
