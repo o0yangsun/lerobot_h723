@@ -24,7 +24,12 @@ def checked_head(path, expected):
 
 
 def extract(source, signature):
-    start = source.index(signature)
+    for marker in (signature + "\n{", signature + " {"):
+        if marker in source:
+            start = source.index(marker)
+            break
+    else:
+        raise AssertionError(f"function definition not found: {signature}")
     end = source.index("\n}", start) + 2
     return source[start:end]
 
