@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-VEHICLE_SHA = "bcef745a2956736d337d112ae4fbc7b1b0d5420c"
+VEHICLE_SHA = "5752bfb3c5aef1bb400ff7eab5bd0163f36ed786"
 LEADER_SHA = "18a3e885fb014a6a73af05ae6b5c59cbbc2aef5d"
 vehicle, leader = map(Path, sys.argv[1:3])
 
