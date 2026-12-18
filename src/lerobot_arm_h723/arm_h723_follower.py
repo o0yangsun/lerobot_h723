@@ -388,6 +388,7 @@ class ArmH723Follower(Robot):
 
         # ---------- 相机（预留）----------
         self.cameras = make_cameras_from_configs(self._build_camera_configs())
+        self._preview_bindings = {}
 
     # ------------------------------------------------------------------ 内部
     @staticmethod
@@ -591,6 +592,7 @@ class ArmH723Follower(Robot):
                     return _rotate_image(c.read_latest(), r)
 
                 status.set_preview(short, _grab)
+                self._preview_bindings[short] = _grab
             # ★ 录制中刻意压到 ~2 Hz / 380px：缩略图编解码要占 GIL，
             #   而控制循环只有 40 ms 的预算（刚为 25 Hz 调过一轮），不能抢。
             #   想看清楚画面请用 `tools/status_web.py --preview`（那时没有控制循环）。
@@ -687,6 +689,9 @@ class ArmH723Follower(Robot):
 
     def _release_resources(self) -> None:
         errors = []
+        for name,fn in self._preview_bindings.items():
+            status.remove_preview(name,fn)
+        self._preview_bindings.clear()
         if self.link is not None:
             try:
                 self.link.close()
