@@ -87,3 +87,59 @@ python examples/selftest_three_repo_integration.py ../Engineering_Robot_H723_ ..
 ```
 
 The runner checks both firmware HEADs against the expected SHAs. No serial port is opened. This is an additional host-level evidence gate, not authorization to merge or flash.
+
+
+## 2026-12-18 VLA 主线恢复与 CDC 接收链路更新（覆盖本文件较早的单槽快照）
+
+本次后续工作以三个核心仓库为主线，EnginerrUp 专项已从 PR #2 和三仓库 CI 中移出，原材料保留在独立分支 `review/engineerup-compat-archive`。
+
+### 固定审查版本
+
+| 仓库 | 原始基线 | 当前审查分支 | 审查提交 |
+| --- | --- | --- | --- |
+| lerobot_h723 | main | review/latest-protocol | `d8768f098dba8f192455dd033b8430405c875a94` |
+| Engineering_Robot_H723_ | vla | review/pc-command-watchdog | `5752bfb3c5aef1bb400ff7eab5bd0163f36ed786` |
+| UserController | vla | review/wire-regression | `99b136545632da3f9cf8de54bc964257a46ae611` |
+
+车辆仓库的 main 与 vla 已分叉，本轮只以 vla 为基线；三个 review 分支均未合并到原始分支。
+
+### 当前 review 分支的真实 CDC 接收实现
+
+车辆和主臂 review 分支都已将原来的单槽 `USB_Received_Data` mailbox 改为独立的 lock-free SPSC packet queue：
+- USB ISR 将每个最多 64 字节的 CDC OUT packet 复制到固定容量队列；
+- 队列保存 tick、内部 transport epoch、长度和数据；
+- overflow、USB reset 或 disconnect 通过 latch 通知 task；task flush queue 并重置 partial-frame parser；
+- task-side stream parser 先重组完整帧，再交给原有 checksum/ID/payload parser；
+- 两端都保留最后一个有效目标，不在 queue reset 时自动归零；
+- leader 0x61 freshness 使用帧首字节到达 tick，避免任务排队延迟把旧队列帧当作新鲜目标。
+
+车辆和主臂原始 `vla` 分支尚未包含这些候选修改；只有 review 分支已更新。两端的完整 timeout/session 状态机仍未全部接入生产控制路径。
+
+### 实际 host 与交叉编译验证
+
+| 仓库 | 测试 | Push | Pull request |
+| --- | --- | --- | --- |
+| Engineering_Robot_H723_ | Host/watchdog | [50279455726](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50279455726) | [50279463492](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50279463492) |
+| Engineering_Robot_H723_ | Debug/Release cross-build | [50279455780](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50279455780) | [50279463437](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50279463437) |
+| UserController | Host/wire | [50280859871](https://github.com/o0yangsun/UserController/actions/runs/50280859871) | [50280867214](https://github.com/o0yangsun/UserController/actions/runs/50280867214) |
+| UserController | Debug/Release cross-build | [50280859776](https://github.com/o0yangsun/UserController/actions/runs/50280859776) | [50280867216](https://github.com/o0yangsun/UserController/actions/runs/50280867216) |
+| lerobot_h723 | 三仓库实际 C/Python integration | [50281326933](https://github.com/o0yangsun/lerobot_h723/actions/runs/50281326933) | [50281337199](https://github.com/o0yangsun/lerobot_h723/actions/runs/50281337199) |
+
+最新三仓库 integration 的实际输出确认：
+- vehicle 与 leader 的 CDC callback 都能保留多个独立 packet snapshots；
+- vehicle 实际 task parser 可跨 callback 重组 0x21 帧；
+- leader 实际 task parser 可跨 callback 重组 0x61，并可处理合并的 target/hold/beep 帧；
+- 坏 checksum 不刷新目标有效期；
+- USB reset 清除旧 partial frame；
+- leader 的目标 freshness 取帧首字节接收 tick；
+- C/Python 上下行协议回归仍通过。
+
+lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smoke 是 `continue-on-error: true` 的 advisory job，不作为主线阻塞门禁。
+
+### 尚未验证与保留限制
+
+1. 没有接真机，没有验证 USB 中断与 FreeRTOS 的实际抢占时序、队列容量在真实数据速率下是否足够。
+2. 原始两个 `vla` 分支没有被修改或烧录；review 分支通过不代表原始固件已部署。
+3. 车辆 watchdog 模型尚未接入生产任务；leader 保留既有 200ms stale-target guard，但完整会话状态机仍待审查。
+4. 现有 wire frame 没有 session ID/sequence。设备端 reset 可清空旧 queue/partial frame，但无法仅凭旧协议区分“主机重连后主动重发的旧目标”和真正新目标；Python 端 flush/action reset 或新增握手仍需进一步审查。
+5. 未修改电机参数、限位、控制策略，未烧录固件，未合并 PR。
