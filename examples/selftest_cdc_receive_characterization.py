@@ -606,6 +606,194 @@ int test_pop(uint32_t *epoch, uint32_t *tick) {
     print(f"{label}: actual CDC_Control_HS DTR close/open transitions flush stale queue entries PASS")
 
 
+
+
+def test_vehicle_downstream_hold(root, vehicle):
+    """Execute production unpack -> Topic publish/subscribe -> DMmotor PC branch."""
+    tx = (vehicle / "USER/Task/Transmission/transmission_task.c").read_text(encoding="utf-8")
+    dm = (vehicle / "USER/Task/DMmotor/DMmotor_task.c").read_text(encoding="utf-8")
+    pub_fn = extract(tx, "static void transmission_topic_pub_push(void)")
+    sub_fn = extract(dm, "static void DMmotor_topic_sub_pull(void)")
+    parser = "\n".join(
+        extract(tx, sig) for sig in (
+            "static int32_t arm_read_i32_le(const uint8_t *p)",
+            "void uppack_pc_cmd_arm_data(void)",
+            "void UnpackPCData(void)",
+            "void set_data(uint8_t rx_byte)",
+        )
+    )
+    reset_fn = extract(tx, "static void pc_rx_stream_reset(void)")
+    marker = "else if(dm_arm_feedback_pub_msg.arm_control_state == PC_based_Controller)//PC控制模式"
+    start = dm.index(marker)
+    end = dm.index("\n        else if(dm_arm_feedback_pub_msg.arm_control_state == MCU_based_Controller)", start)
+    pc_branch = dm[start:end].replace(
+        marker, "if (dm_arm_feedback_pub_msg.arm_control_state == PC_based_Controller)", 1
+    )
+
+    preamble = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <limits.h>
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+#define HEAD_BUF_LEN 4u
+#define CRC_BUF_LEN 2u
+#define USB_ARM_CMD_DATA_LEN 27u
+#define HEADER_SOF 0xFFu
+enum { STEP_HEADER_SOF=0, STEP_ADDRESS=1, STEP_ID=2, STEP_LEN=3, STEP_DATA=4, STEP_SC=5, STEP_AC=6 };
+enum { User_defined_Controller=0, PC_based_Controller=1, MCU_based_Controller=2 };
+enum { Motor1=0, Motor2=1, Motor3=2, Motor4=3, Motor5=4, Motor6=5, Motor7=6 };
+#define AUTO_WAIT 0
+typedef struct { int unused; } publisher_t;
+typedef struct { int unused; } subscriber_t;
+typedef struct { int unused; } hcan_t;
+typedef struct { int unused; } DMmotorControl;
+struct pc_cmd_arm_msg {
+    float joint_pos[6];
+    uint8_t control_state;
+    int8_t gripper_torque_cmd;
+    int8_t pc_ctrl_process_state;
+};
+struct cmd_chassis_msg { uint8_t unused[32]; };
+struct pc_cmd_voice_control_msg { uint8_t unused[16]; };
+struct pc_cmd_arm_msg receive_pc_cmd_arm_msg_data;
+static struct pc_cmd_arm_msg topic_arm_cache;
+struct pc_cmd_arm_msg dm_receive_pc_cmd_arm_msg_data;
+static publisher_t pub_arm_obj, pub_other_obj[3];
+static subscriber_t sub_arm_obj, sub_other_obj[4];
+publisher_t *pc_cmd_arm_topic_publish=&pub_arm_obj;
+publisher_t *pc_cmd_chassis_topic_publish=&pub_other_obj[0];
+publisher_t *pc_cmd_voice_control_publisher=&pub_other_obj[1];
+publisher_t *nuc_keyboard_publisher=&pub_other_obj[2];
+subscriber_t *subscribe_cmd_pc_arm_topic=&sub_arm_obj;
+subscriber_t *subscribe_ins_topic=&sub_other_obj[0];
+subscriber_t *subscribe_arm_feedback_topic=&sub_other_obj[1];
+subscriber_t *subscribe_movej_ref_topic=&sub_other_obj[2];
+subscriber_t *publish_dm_arm_ctrl_mode_topic=&sub_other_obj[3];
+subscriber_t *publish_gripper_ctrl_mode_topic=&sub_other_obj[0];
+subscriber_t *publish_mcu_gripper_ctrl_mode_topic=&sub_other_obj[1];
+static struct cmd_chassis_msg receive_pc_cmd_chassis_data;
+static struct pc_cmd_voice_control_msg receive_pc_cmd_voice_control_data;
+static uint16_t receive_pc_keyboard_data;
+static uint8_t transmission_subscribe_ins_data[64], transmission_subscribe_arm_feedback_data[64];
+static uint8_t dmmotor_subscribe_movej_ref_data[128];
+static int arm_control_state, gripper_state, mcu_gripper_state;
+static struct { int arm_control_state; } dm_arm_feedback_pub_msg;
+static float dm_pc_motor_angles[6];
+static DMmotorControl motor_controls[7];
+static hcan_t hfdcan2, hfdcan3;
+static float applied_deg[6];
+static unsigned applied_calls[6];
+static int8_t applied_gripper_torque;
+static unsigned applied_gripper_calls;
+static int auto_ctrl_mode, pc_ctrl_process_last_state;
+static uint8_t USB_Received_Data[2048], Rx_data[64];
+static uint32_t USB_Received_Len, num_count, sum_check, addr_check, arm_cmd_len_bad_cnt;
+static uint8_t Data_len;
+static struct { uint8_t bytes[65]; uint16_t used; uint32_t first_tick_ms; } pc_rx_stream;
+void set_data(uint8_t rx_byte);
+void UnpackPCData(void);
+void uppack_pc_cmd_arm_data(void);
+static uint8_t pub_push_msg(publisher_t *pub, void *data) {
+    if (pub == pc_cmd_arm_topic_publish) memcpy(&topic_arm_cache, data, sizeof topic_arm_cache);
+    return 1u;
+}
+static uint8_t sub_get_msg(subscriber_t *sub, void *data) {
+    if (sub == subscribe_cmd_pc_arm_topic) memcpy(data, &topic_arm_cache, sizeof topic_arm_cache);
+    return 1u;
+}
+void DMcontrol_motor_1(hcan_t *h, DMmotorControl *m, float v) {(void)h;(void)m;applied_deg[0]=v;applied_calls[0]++;}
+void DMcontrol_motor_2(hcan_t *h, DMmotorControl *m, float v) {(void)h;(void)m;applied_deg[1]=v;applied_calls[1]++;}
+void DMcontrol_motor_3(hcan_t *h, DMmotorControl *m, float v) {(void)h;(void)m;applied_deg[2]=v;applied_calls[2]++;}
+void DMcontrol_motor_4(hcan_t *h, DMmotorControl *m, float v) {(void)h;(void)m;applied_deg[3]=v;applied_calls[3]++;}
+void DMcontrol_motor_5(hcan_t *h, DMmotorControl *m, float v) {(void)h;(void)m;applied_deg[4]=v;applied_calls[4]++;}
+void DMcontrol_motor_6(hcan_t *h, DMmotorControl *m, float v) {(void)h;(void)m;applied_deg[5]=v;applied_calls[5]++;}
+void DMcontrol_motor_7(hcan_t *h, int8_t v) {(void)h;applied_gripper_torque=v;applied_gripper_calls++;}
+void uppack_pc_cmd_chassis_data(void) {}
+void uppack_keyboard_data(void) {}
+void uppack_pc_cmd_voice_control(void) {}
+"""
+    frame_a = make_vehicle_frame((12345, -23456, 30000, -40000, 50000, -60000),
+                                 effort=-12, control=1, process=6)
+    frame_b = make_vehicle_frame((-76543, 65432, -54321, 43210, -32109, 21098),
+                                 effort=37, control=1, process=0)
+    c_source = preamble + "\n" + parser + "\n" + reset_fn + "\n" + pub_fn + "\n" + sub_fn
+    c_source += "\nvoid dmmotor_pc_step(void) {\n" + pc_branch + "\n}\n"
+    c_source += f"""
+static const uint8_t frame_a[] = {{{",".join(map(str, frame_a))}}};
+static const uint8_t frame_b[] = {{{",".join(map(str, frame_b))}}};
+static void parse(const uint8_t *p, size_t n) {{
+    memcpy(USB_Received_Data, p, n);
+    USB_Received_Len = (uint32_t)n;
+    UnpackPCData();
+}}
+static void publish_consume_and_apply(void) {{
+    transmission_topic_pub_push();
+    DMmotor_topic_sub_pull();
+    dmmotor_pc_step();
+}}
+static void check_applied(const int32_t raw[6], int8_t torque) {{
+    for (unsigned i=0; i<6; ++i) {{
+        const float expected = ((float)raw[i] / 10000.0f) * 57.3f;
+        assert(applied_calls[i] > 0u);
+        assert(applied_deg[i] > expected - 0.001f && applied_deg[i] < expected + 0.001f);
+    }}
+    assert(applied_gripper_calls > 0u && applied_gripper_torque == torque);
+}}
+int main(void) {{
+    const int32_t raw_a[6] = {{12345,-23456,30000,-40000,50000,-60000}};
+    const int32_t raw_b[6] = {{-76543,65432,-54321,43210,-32109,21098}};
+    dm_arm_feedback_pub_msg.arm_control_state = PC_based_Controller;
+    parse(frame_a, sizeof frame_a);
+    assert(arm_cmd_len_bad_cnt == 0u);
+    assert(receive_pc_cmd_arm_msg_data.joint_pos[0] > 1.2344f &&
+           receive_pc_cmd_arm_msg_data.joint_pos[0] < 1.2346f);
+    assert(receive_pc_cmd_arm_msg_data.gripper_torque_cmd == -12);
+    assert(receive_pc_cmd_arm_msg_data.pc_ctrl_process_state == 6);
+    publish_consume_and_apply();
+    check_applied(raw_a, -12);
+    assert(auto_ctrl_mode == AUTO_WAIT && pc_ctrl_process_last_state == 6);
+
+    /* The production DTR/reset path calls this parser reset. It must not erase
+       the last decoded command; prove the real Topic publisher/subscriber and
+       PC control branch keep applying the same six targets and gripper torque. */
+    pc_rx_stream_reset();
+    memset(&dm_receive_pc_cmd_arm_msg_data, 0, sizeof dm_receive_pc_cmd_arm_msg_data);
+    memset(dm_pc_motor_angles, 0, sizeof dm_pc_motor_angles);
+    publish_consume_and_apply();
+    check_applied(raw_a, -12);
+
+    /* A corrupt new frame cannot replace the last accepted command. */
+    uint8_t bad[sizeof frame_b];
+    memcpy(bad, frame_b, sizeof bad);
+    bad[sizeof bad - 1u] ^= 0x80u;
+    parse(bad, sizeof bad);
+    publish_consume_and_apply();
+    check_applied(raw_a, -12);
+
+    /* A later valid frame flows through the same production chain and replaces it. */
+    parse(frame_b, sizeof frame_b);
+    publish_consume_and_apply();
+    check_applied(raw_b, 37);
+    puts("vehicle: production UnpackPCData -> Topic pub/sub -> DMmotorTask PC branch retains last target across parser/DTR reset and updates on fresh frame PASS");
+    return 0;
+}}
+"""
+    with tempfile.TemporaryDirectory() as d:
+        cfile = Path(d) / "vehicle_downstream_hold.c"
+        exe = Path(d) / "vehicle_downstream_hold"
+        cfile.write_text(c_source, encoding="utf-8")
+        subprocess.run(
+            ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+             "-fsanitize=undefined", "-fno-sanitize-recover=all",
+             str(cfile), "-o", str(exe), "-lm"],
+            check=True,
+        )
+        subprocess.run([str(exe)], check=True)
+
+
 def main():
     checked_head(vehicle, VEHICLE_SHA)
     checked_head(leader, LEADER_SHA)
@@ -613,6 +801,7 @@ def main():
         root = Path(tmp)
         test_leader_queue(root)
         test_vehicle_queue_and_stream(root)
+        test_vehicle_downstream_hold(root, vehicle)
         test_vehicle_queue_watchdog(root)
         test_cdc_dtr_control(root, vehicle, "vehicle")
         test_cdc_dtr_control(root, leader, "leader")
