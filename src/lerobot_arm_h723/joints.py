@@ -166,7 +166,14 @@ class AffineMap:
 
     @staticmethod
     def from_dict(d: dict) -> AffineMap:
-        return AffineMap(a=float(d.get("a", 1.0)), b=float(d.get("b", 0.0)))
+        if not isinstance(d,dict) or set(d)!={"a","b"}:
+            raise ValueError("Calibration entry requires explicit a and b")
+        if any(isinstance(d[k],bool) or not isinstance(d[k],(int,float)) for k in ("a","b")):
+            raise ValueError("Calibration coefficients must be numeric")
+        a,b=float(d["a"]),float(d["b"])
+        if not math.isfinite(a) or not math.isfinite(b) or abs(a)<1e-9:
+            raise ValueError("Invalid calibration coefficients")
+        return AffineMap(a=a,b=b)
 
     def __str__(self) -> str:
         return f"a={self.a:+.4f} b={self.b:+.4f}rad({math.degrees(self.b):+.1f}°)"

@@ -334,7 +334,7 @@ FOLLOWER_VELS = [0.001, -0.002, 0.003, -0.004, 0.005, -0.006]
 
 
 def leader_frame() -> bytes:
-    data = b"".join(struct.pack("<i", int(round(v * 10000))) for v in LEADER_ANGLES) + bytes([1])
+    data = b"".join(struct.pack("<i", int(round(v * 10000))) for v in [*LEADER_ANGLES, 0.1]) + bytes([1])
     return F.build_frame(F.ID_LEADER_UP, data)
 
 
@@ -525,12 +525,41 @@ def main() -> int:
     )
     robot4.connect()
     robot4.get_observation()
+    before = len(decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET))
+    rejected = False
+    try:
+        robot4.send_action({"joint_1.pos": 0.3})
+    except ValueError:
+        rejected = True
+    check("first partial action rejected before TX", rejected and len(decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET)) == before)
     robot4.send_action({f"joint_{i}.pos": 0.3 for i in range(1, 7)})
     d4 = decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET)  # type: ignore[union-attr]
     g4 = [struct.unpack("<i", d4[-1][i * 4 : i * 4 + 4])[0] / 10000 for i in range(6)]
     check("affine: joint_1 = -2*0.3+0.5 = -0.1（反向+偏移）", abs(g4[0] - (-0.1)) < 1e-4, f"{g4[0]:.4f}")
     check("affine: 未定义的 joint_3 走恒等映射 = 0.3", abs(g4[2] - 0.3) < 1e-4, f"{g4[2]:.4f}")
+    for bad in ({"joint_2.pos":0.4}, {**{f"joint_{i}.pos":0.3 for i in range(1,7)}, "joint_1.pos":float("nan")}):
+        before = len(decode_written(robot4.link._ser, F.ID_FOLLOWER_TARGET))
+        try:
+            robot4.send_action(bad)
+        except ValueError:
+            check("invalid affine action rejected atomically", len(decode_written(robot4.link._ser,F.ID_FOLLOWER_TARGET))==before)
+        else:
+            check("invalid affine action rejected atomically", False)
     robot4.disconnect()
+    robot4.connect()
+    check("reconnect invalidates previous observation and command", not robot4._has_obs and not robot4._has_cmd)
+    robot4.disconnect()
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as folder:
+        rejected = False
+        try:
+            pkg.ArmH723Follower(pkg.ArmH723FollowerConfig(
+                port="FAKE_FOLLOWER", id="missing-map", mapping_mode="affine",
+                mapping_file=str(Path(folder)/"missing.json")))
+        except FileNotFoundError:
+            rejected = True
+        check("missing affine calibration fails before connecting", rejected)
 
     # ---------------------------------------------------------------- 从臂 7 路（夹爪）
     robot7 = pkg.ArmH723Follower(pkg.ArmH723FollowerConfig(port="FAKE_FOLLOWER", id="t7", use_gripper=True))
@@ -563,7 +592,7 @@ def main() -> int:
     check("robot.cameras 里也是两个", set(robotc.cameras) == {"front", "wrist"}, str(list(robotc.cameras)))
 
     # ---------------------------------------------------------------- 主臂
-    teleop = pkg.ArmH723Leader(pkg.ArmH723LeaderConfig(port="FAKE_LEADER", id="tl"))
+    teleop = pkg.ArmH723Leader(pkg.ArmH723LeaderConfig(port="FAKE_LEADER", id="tl", gripper_threshold_rad=0.2))
     check("主臂默认 7 路（6 关节 + 夹爪）",
           teleop.joint_names == [f"joint_{i}" for i in range(1, 7)] + ["gripper"],
           str(teleop.joint_names))
@@ -574,19 +603,21 @@ def main() -> int:
     check("get_action 数值与喂进的 0x60 一致", ok, f"{[round(act_l[f'joint_{i}.pos'], 4) for i in range(1, 7)]}")
     check("读到 locked=1", teleop.last_locked == 1, str(teleop.last_locked))
 
-    teleop.send_feedback({f"joint_{i}.pos": 0.7 for i in range(1, 7)})
+    teleop.send_feedback({f"joint_{i}.pos": (-0.7 if i == 2 else 0.7) for i in range(1, 7)})
     dt = decode_written(teleop.link._ser, F.ID_LEADER_TARGET)  # type: ignore[union-attr]
     check("send_feedback 发出 0x61", len(dt) >= 1, f"{len(dt)} 帧")
     check("0x61 数据段 29 字节（7×4 + 1）", len(dt[-1]) == 29, str(len(dt[-1])))
     gt = [struct.unpack("<i", dt[-1][i * 4 : i * 4 + 4])[0] / 10000 for i in range(6)]
-    check("0x61 目标值 == 传进去的 0.7", all(abs(v - 0.7) < 1e-4 for v in gt), f"{[round(v, 4) for v in gt]}")
+    check("0x61 目标值 == 传进去的 0.7", all(abs(v - (-0.7 if i == 1 else 0.7)) < 1e-4 for i,v in enumerate(gt)), f"{[round(v, 4) for v in gt]}")
     check("0x61 末字节是生效标志 1", dt[-1][28] == 1, str(dt[-1][28]))
 
-    # 缺键应沿用上次值，不清零
-    teleop.send_feedback({"joint_1.pos": -0.5})
-    dt = decode_written(teleop.link._ser, F.ID_LEADER_TARGET)  # type: ignore[union-attr]
-    gt = [struct.unpack("<i", dt[-1][i * 4 : i * 4 + 4])[0] / 10000 for i in range(6)]
-    check("缺键沿用上次目标（joint_2 仍为 0.7，不是 0）", abs(gt[1] - 0.7) < 1e-4, f"{[round(v, 4) for v in gt]}")
+    before = len(teleop.link._ser.written)
+    try:
+        teleop.send_feedback({"joint_1.pos": -0.5})
+    except ValueError:
+        check("reverse partial feedback rejected without TX",len(teleop.link._ser.written)==before)
+    else:
+        check("reverse partial feedback rejected without TX",False)
 
     # enable / hold 帧
     before = len(teleop.link._ser.written)  # type: ignore[union-attr]
@@ -615,7 +646,8 @@ def main() -> int:
     # 断开两侧：主臂应补 0x63 HOLD；从臂应补一帧「目标 = 当前位置（目标帧）」
     _ser_follower = robot.link._ser                     # type: ignore[union-attr]
     teleop.disconnect()
-    robot.disconnect()
+    robot.get_observation()  # refresh decoded feedback immediately before graceful close
+    robot.disconnect(hold_position=True)
 
     _ids_le = []
     for _blob in _ser_leader.written[_n_before:]:

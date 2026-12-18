@@ -384,6 +384,8 @@ def decode_leader_uplink(data: bytes) -> LeaderUplink:
         [4k]         1 字节          = 使能状态
         ⇒ k = (dlen - 1) // 4
     """
+    if len(data) not in (25, 29):
+        raise ValueError(f"Invalid leader feedback payload length: {len(data)}")
     nj = (len(data) - 1) // 4
     raw = _unpack_i32s(data, 0, nj)
     return LeaderUplink(joint_rad=[_wire_to_rad(v) for v in raw], locked=data[-1])
@@ -391,6 +393,8 @@ def decode_leader_uplink(data: bytes) -> LeaderUplink:
 
 def encode_leader_target(joint_rad: list[float], flag: int = 1) -> bytes:
     """0x61 PC → 主臂：k 个目标角(rad×10000) + 1 字节生效标志。"""
+    if len(joint_rad) not in (6, 7):
+        raise ValueError("Leader target requires six legacy or seven current channels")
     return _pack_i32s([_rad_to_wire(v) for v in joint_rad]) + bytes([flag & 0xFF])
 
 
@@ -507,9 +511,11 @@ def encode_follower_target(
                               ⇒ 车端 τ = cmd/100 × DM7_TAU_MAX（`DMmotor_task.c`）
     负值按二补码写入（`-50 → 0xCE`），车端用 `(int8_t)Rx_data[28]` 读回。
     """
+    if len(joint_rad) != FOLLOWER_WIRE_JOINTS:
+        raise ValueError("Follower target requires exactly six joint angles")
     g = int(gripper)
-    if not (-128 <= g <= 127):
-        raise ValueError(f"夹爪字节越界：{g}（必须是 int8 范围 −128..127；负值按二补码写入）")
+    if g != gripper or not (-100 <= g <= 100):
+        raise ValueError(f"Invalid normalized gripper command: {gripper}; expected integer -100..100")
     return (
         _pack_i32s([_rad_to_wire(v) for v in joint_rad])
         + bytes([g & 0xFF, control_state & 0xFF, process_state & 0xFF])
@@ -528,7 +534,7 @@ class SerialLink:
       · 有独立收线程才能提供"这一帧多旧"的判断，从而做失联检测。
     """
 
-    def __init__(self, port: str, baudrate: int = 115200, name: str = "link") -> None:
+    def __init__(self, port: str, baudrate: int = 115200, name: str = "link", *, rx_gap_timeout_s: float | None = None, require_dtr_session: bool = True) -> None:
         try:
             import serial  # pyserial
         except ImportError as e:  # pragma: no cover
@@ -537,6 +543,10 @@ class SerialLink:
         self.port = port
         self.baudrate = baudrate
         self.name = name
+        if rx_gap_timeout_s is not None and (not math.isfinite(rx_gap_timeout_s) or rx_gap_timeout_s <= 0):
+            raise ValueError("rx_gap_timeout_s must be finite and positive")
+        self._rx_gap_timeout_s = rx_gap_timeout_s
+        self._require_dtr_session = bool(require_dtr_session)
 
         # timeout 要小：收线程每轮最多阻塞这么久，才能及时响应 stop
         #
@@ -550,7 +560,7 @@ class SerialLink:
         self._ser = None
         for attempt in range(4):
             try:
-                self._ser = serial.Serial(port=port, baudrate=baudrate, timeout=0.05)
+                self._ser = serial.Serial(port=port, baudrate=baudrate, timeout=0.05, write_timeout=0.5)
                 break
             except Exception as e:  # noqa: BLE001
                 last_err = e
@@ -559,15 +569,37 @@ class SerialLink:
         if self._ser is None:
             raise RuntimeError(f"打开 {port} 失败（重试 4 次）：{last_err}")
         try:
+            # A new transport session must not inherit feedback or command bytes
+            # buffered by the previous session. If either flush cannot be
+            # guaranteed, fail closed instead of silently re-stamping stale RX
+            # data or replaying queued TX bytes as a fresh session.
             self._ser.reset_input_buffer()
             self._ser.reset_output_buffer()
-        except Exception:  # noqa: BLE001 - 某些驱动不支持这两个 ioctl，无害
-            pass
+            if self._require_dtr_session:
+                # DTR is a CDC control-plane session marker, not an application
+                # frame. Force a low/high transition on every open so firmware
+                # can flush queued packets and partial frames even when the USB
+                # device stayed enumerated across a process/COM-port restart.
+                self._ser.dtr = False
+                self._ser.dtr = True
+                # Discard telemetry emitted while the control line was toggled.
+                self._ser.reset_input_buffer()
+                self._ser.reset_output_buffer()
+        except Exception as e:  # noqa: BLE001
+            try:
+                self._ser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise OSError(
+                f"{self.name}: cannot clear serial RX/TX buffers or establish CDC DTR session boundary; refusing new session"
+            ) from e
 
         self.parser = FrameParser()
         self._lock = threading.Lock()
         self._tx_lock = threading.Lock()
         self._stop = threading.Event()
+        self._fault_reason: str | None = None
+        self._closed = False
 
         self._latest: dict[int, tuple[float, bytes]] = {}
         self._arrivals: dict[int, deque] = {}
@@ -575,34 +607,68 @@ class SerialLink:
         self.rx_frames = 0
         self.tx_bytes = 0
 
+        self._reader_started_at = time.perf_counter()
         self._thread = threading.Thread(target=self._rx_loop, name=f"{name}-rx", daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._invalidate("RX thread startup failed")
+            self._ser.close()
+            raise
 
     # ---------------- 收 ----------------
+    def _invalidate(self, reason: str | None = None) -> None:
+        # Never resurrect a faulted session from a later RX event.
+        with self._lock:
+            if reason is not None and self._fault_reason is None:
+                self._fault_reason = reason
+            self._stop.set()
+            self._latest.clear()
+            self._arrivals.clear()
+
+    @property
+    def fault_reason(self) -> str | None:
+        with self._lock:
+            return self._fault_reason
+
     def _rx_loop(self) -> None:
+        previous = self._reader_started_at
         while not self._stop.is_set():
             try:
+                if self._rx_gap_timeout_s is not None and time.perf_counter()-previous >= self._rx_gap_timeout_s:
+                    raise OSError("reader progress gap; buffered feedback age unknown")
+                if not self._ser.is_open:
+                    raise OSError("serial port closed")
                 waiting = self._ser.in_waiting
-                chunk = self._ser.read(waiting if waiting > 0 else 1)
+                chunk = self._ser.read(min(waiting, 4096) if waiting > 0 else 1)
+                # Host read completion time, NOT actual USB/sensor arrival time.
+                now = time.perf_counter()
+                if self._rx_gap_timeout_s is not None and now-previous >= self._rx_gap_timeout_s:
+                    raise OSError("reader progress gap; buffered feedback age unknown")
+                previous = now
+                if not chunk:
+                    continue
+                frames = self.parser.feed(chunk)
+                if self._rx_gap_timeout_s is not None and time.perf_counter()-now >= self._rx_gap_timeout_s:
+                    raise OSError("parser progress gap; buffered feedback age unknown")
+                with self._lock:
+                    if self._stop.is_set():
+                        break
+                    for nid,data in frames:
+                        self._latest[nid] = (now,data)
+                        self._arrivals.setdefault(nid,deque(maxlen=64)).append(now)
+                        self.rx_frames += 1
             except Exception as e:  # noqa: BLE001
                 if not self._stop.is_set():
-                    logger.warning("[%s] 读串口异常：%s", self.name, e)
-                    time.sleep(0.1)
-                continue
-
-            if not chunk:
-                continue
-
-            for nid, data in self.parser.feed(chunk):
-                now = time.perf_counter()
-                with self._lock:
-                    self._latest[nid] = (now, data)
-                    self._arrivals.setdefault(nid, deque(maxlen=64)).append(now)
-                self.rx_frames += 1
+                    logger.warning("[%s] receive fault: %s",self.name,e)
+                    self._invalidate(f"RX: {e}")
+                break
 
     def latest(self, nid: int) -> tuple[float, bytes] | None:
-        """返回 (帧到达时刻 perf_counter, 数据段)；没有收到过则 None。"""
+        """Host read-completion timestamp and payload, only while healthy."""
         with self._lock:
+            if self._stop.is_set() or not self._ser.is_open:
+                return None
             return self._latest.get(nid)
 
     def latest_age_s(self, nid: int) -> float | None:
@@ -635,27 +701,50 @@ class SerialLink:
 
     # ---------------- 发 ----------------
     def send(self, frame: bytes) -> None:
+        # Single write attempt only. A short/failed write can have delivered
+        # some or all bytes: never automatically retry an ambiguous command.
         with self._tx_lock:
-            self._ser.write(frame)
-            # USB CDC 无硬件流控，flush 只是把数据交给驱动，代价很小；
-            # 不 flush 也能工作，但早失败早发现更有价值。
+            if not self.is_open:
+                raise OSError(f"{self.name}: link closed or faulted")
             try:
-                self._ser.flush()
-            except Exception:  # noqa: BLE001
-                pass
-        self.tx_frames += 1
-        self.tx_bytes += len(frame)
+                written = self._ser.write(frame)
+                if type(written) is not int or written != len(frame):
+                    raise OSError(f"short serial write: {written!r}/{len(frame)}")
+            except Exception as e:
+                self._invalidate(f"TX: {e}")
+                raise OSError(f"{self.name}: uncertain serial delivery; session faulted") from e
+            # No flush: driver drain is not device acknowledgement and may
+            # block independently of pyserial write_timeout.
+            with self._lock:
+                if self._stop.is_set() or not self._ser.is_open:
+                    raise OSError(f"{self.name}: session ended during write; delivery uncertain")
+                self.tx_frames += 1
+                self.tx_bytes += len(frame)
 
     # ---------------- 收尾 ----------------
     def close(self) -> None:
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=0.5)
-        try:
-            self._ser.close()
-        except Exception:  # noqa: BLE001
-            pass
+        # Revoke queued writers immediately, then serialize physical close
+        # against the already-admitted write. Cannot retract in-flight bytes.
+        self._invalidate()
+        with self._tx_lock:
+            if self._closed:
+                return
+            if self._thread.is_alive() and self._thread is not threading.current_thread():
+                self._thread.join(timeout=0.5)
+            if self._require_dtr_session:
+                try:
+                    self._ser.dtr = False
+                except Exception as e:  # noqa: BLE001
+                    # The next open repeats a mandatory low/high transition and
+                    # fails closed if the driver cannot establish it.
+                    logger.debug("[%s] DTR deassert during close failed: %s", self.name, e)
+            try:
+                self._ser.close()
+            except Exception as e:
+                self._invalidate(f"close: {e}")
+                raise OSError(f"{self.name}: serial close failed") from e
+            self._closed = True
 
     @property
     def is_open(self) -> bool:
-        return bool(getattr(self._ser, "is_open", False))
+        return not self._stop.is_set() and bool(getattr(self._ser,"is_open",False))

@@ -129,6 +129,10 @@ def main() -> int:
                     help="即使固件处于 PC 档也发帧（危险，默认拒绝）")
     args = ap.parse_args()
 
+    # Review branch: freeze this legacy hardware tool before any I/O.
+    print("REVIEW_BLOCKED: obsolete debugger field and unapproved cleanup target; use offline selftests.", file=sys.stderr)
+    return 2
+
     print("=" * 88)
     print("车端从臂【真板 HIL】自检   port=%s" % args.port)
     print("=" * 88)

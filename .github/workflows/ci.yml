@@ -1,0 +1,59 @@
+name: Hardware-free checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  selftests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pyserial draccus numpy
+      - run: python examples/selftest_current_wire.py
+      - run: python examples/selftest_shared_wire.py
+      - run: python examples/selftest_legacy_tool_guards.py
+      - run: python examples/selftest_upstream_loss.py
+      - run: python examples/selftest_follower_loss.py
+      - run: python examples/selftest_action_validation.py
+      - run: python examples/selftest_reverse_feedback.py
+      - run: python examples/selftest_direct_leader_guards.py
+      - run: python examples/selftest_authority_model.py
+      - run: python examples/selftest_serial_transport.py
+      - run: python examples/selftest_lifecycle.py
+      - run: python examples/selftest_protocol.py
+      - run: python examples/selftest_middleware.py
+      - run: python examples/selftest_safety_guards.py
+      - run: python examples/selftest_pair_safety.py
+      - run: python examples/selftest_cli_draccus.py
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check dist/*
+      - run: python -m pip install dist/*.whl
+      - run: python -m pip check
+      - run: cd /tmp && python -c "import lerobot_arm_h723.frame; import lerobot_arm_h723.joints"
+  upstream-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install lerobot
+      - run: python -m pip install -e .
+      - run: python examples/check_upstream_compatibility.py
+      - run: python examples/check_upstream_cli.py

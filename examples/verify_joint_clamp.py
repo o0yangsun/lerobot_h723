@@ -119,6 +119,10 @@ def main() -> int:
     ap.add_argument("--octo", action="store_true")
     args = ap.parse_args()
 
+    # Review branch: freeze this legacy hardware tool before any I/O.
+    print("REVIEW_BLOCKED: debugger access and unapproved limit/cleanup test; use offline selftests.", file=sys.stderr)
+    return 2
+
     if not args.octo:
         print("❌ 本项必须 --octo（要读 current_angle 才知道发给电机的是什么）")
         return 2

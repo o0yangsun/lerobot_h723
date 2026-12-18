@@ -50,7 +50,7 @@ C 段启动命令（主臂已与从臂姿态对齐时）：
 
 ━━━ 为什么要有 --soft-limits（默认开）━━━
 
-主臂和从臂的**行程不一样**，且有几个关节是"从臂更窄"（见 FOLLOWER_LIMIT_DEG 的注释）。
+主臂和从臂的**行程不一样**，且有几个关节是"从臂更窄"（见 FOLLOWER_LIMIT_RAD 的注释）。
 C 段是**人来拖**，没有 B 段脚本那样的发送前限位检查 ⇒ 主臂拖出界时，
 从臂会贴死在车端固件的限位上顶着，表现是"主臂在动、从臂不动"，极易被误判成链路故障。
 本脚本因此在【从臂侧】把目标钳进固件限位内一圈，并在屏幕上标出是哪几路被钳了。
@@ -101,18 +101,28 @@ NJ = FOLLOWER_WIRE_JOINTS
 #     J3         +3 ~ +177              -2.9 ~ +151.8         从臂（少 25°）
 #     J6       -177 ~ +177              -90.0 ~ +90.0         从臂（少一半）
 #
-#   其余三路反而是主臂更窄（J1 主臂 ±87 < 从臂 ±137.5、J5 主臂 -22~+87 < 从臂 ±94.5），
+#   其余三路反而是主臂更窄（J1 主臂 ±87 < 从臂 ±137.5、J5 以当前固件 ±40° 为准），
 #   所以"钳位"这件事不能靠哪一侧的直觉，必须两边都算 —— 这里只做从臂侧。
 #   （主臂侧那一层由控制器固件自己的软限位承担，PC 改不了也没必要改。）
 # --------------------------------------------------------------------------------------
-FOLLOWER_LIMIT_DEG = [
-    (-135.5, 135.5),   # J1  固件 ±2.40 rad = ±137.5
-    (-118.3, 0.9),     # J2  固件 -2.10 ~ +0.05
-    (-0.9, 149.8),     # J3  固件 -0.05 ~ +2.65
-    (-177.9, 177.9),   # J4  固件 ±3.14
-    (-92.5, 92.5),     # J5  固件 ±1.65
-    (-88.0, 88.0),     # J6  固件 ±1.57
+# DMmotor_task.h at vehicle review revision 5534bc3.
+# Preserve the existing preview margin of 2 degrees; do all comparisons in rad.
+FOLLOWER_FIRMWARE_LIMIT_RAD = [
+    (-2.4, 2.4), (-2.1, 0.05), (-0.05, 2.65),
+    (-3.14, 3.14), (-0.69813, 0.69813), (-1.57, 1.57),
 ]
+_PREVIEW_MARGIN_RAD = math.radians(2.0)
+FOLLOWER_LIMIT_RAD = [(lo + _PREVIEW_MARGIN_RAD, hi - _PREVIEW_MARGIN_RAD)
+                      for lo, hi in FOLLOWER_FIRMWARE_LIMIT_RAD]
+
+
+def preview_clamp_rad(index: int, value: float) -> tuple[float, bool]:
+    if not math.isfinite(value):
+        raise ValueError("Non-finite joint target")
+    lo, hi = FOLLOWER_LIMIT_RAD[index]
+    result = max(lo, min(hi, value))
+    return result, result != value
+
 
 # --------------------------------------------------------------------------------------
 # ★ Windows 上的定周期：为什么 60 Hz 不能直接 time.sleep(1/60)
@@ -320,6 +330,13 @@ def main() -> int:
     ap.add_argument("--expect-free", action="store_true",
                     help="启动时若主臂仍锁死则拒绝运行（C 段建议加：强制先按一次 PA15 失能）")
     args = ap.parse_args()
+
+    # Review branch: retain read-only preview, block unreviewed live path.
+    if args.live:
+        print("REVIEW_BLOCKED: independent live path needs freshness and recovery review; use offline selftests.", file=sys.stderr)
+        return 2
+    # Do not open a debugger or drive leader alignment during preview.
+    args.align_leader = "off"
 
     # ★ 必须在任何定周期循环之前：把 Windows 系统计时器粒度压到 1 ms，
     #   否则 time.sleep 被量化到 15.6 ms，60 Hz 会掉成 ~30 Hz（见上面 sleep_until 的说明）。
@@ -599,13 +616,8 @@ def main() -> int:
                 v = jm.get(name).apply(leader_rad[i])
                 if args.soft_limits:
                     # 注意别写成 lo/hi —— lo 在上文是 leader 帧，会被覆盖（踩过一次）
-                    lim_lo, lim_hi = FOLLOWER_LIMIT_DEG[i]
-                    if v < lim_lo:
-                        v = lim_lo
-                        clamp_cnt[i] += 1
-                    elif v > lim_hi:
-                        v = lim_hi
-                        clamp_cnt[i] += 1
+                    v, clamped = preview_clamp_rad(i, v)
+                    clamp_cnt[i] += int(clamped)
                 if has_obs:
                     cur = last_obs[i]
                     v = max(cur - args.max_rel, min(cur + args.max_rel, v))

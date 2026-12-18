@@ -120,6 +120,10 @@ def main() -> int:
     ap.add_argument("--octo", action="store_true", help="读固件变量")
     args = ap.parse_args()
 
+    # Review branch: freeze this legacy hardware tool before any I/O.
+    print("REVIEW_BLOCKED: debugger access and unapproved cleanup target; use offline selftests.", file=sys.stderr)
+    return 2
+
     print("=" * 96)
     print("  停发语义验证：① 不清零  ② 每轮重放  ③ calibrated 锁存")
     print("=" * 96)

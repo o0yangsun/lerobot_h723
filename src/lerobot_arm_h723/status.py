@@ -215,7 +215,8 @@ PREVIEW_DIR = os.path.dirname(STATE_FILE) or "/tmp"
 PREVIEW_NAMES = ("front", "wrist")
 
 _preview_hooks: dict[str, Any] = {}
-_preview_started = False
+_preview_lock = threading.Lock()
+_preview_workers: dict[str, threading.Thread] = {}
 
 
 def _pv_path(name: str) -> str:
@@ -223,69 +224,94 @@ def _pv_path(name: str) -> str:
 
 
 def set_preview(name: str, fn: Any) -> None:
-    """注册一路缩略图来源。`fn()` 应返回 **已旋转** 的 BGR ndarray（与录进数据集的画面一致）。"""
-    _preview_hooks[name] = fn
+    """Register or replace a read-only preview source."""
+    with _preview_lock:
+        _preview_hooks[name] = fn
 
 
-def clear_previews() -> None:
-    """删掉上一场留下的缩略图 —— 否则页面上会显示上一次的旧画面，很误导。"""
-    for name in PREVIEW_NAMES:
+def remove_preview(name: str, fn: Any) -> None:
+    """Remove only the caller's own source; fence an in-flight old image."""
+    with _preview_lock:
+        if _preview_hooks.get(name) is not fn:
+            return
+        _preview_hooks.pop(name,None)
         try:
             os.remove(_pv_path(name))
         except OSError:
             pass
 
 
-def _pv_one(name: str, fn: Any, interval_s: float, width: int, quality: int) -> None:
-    """单路出图线程。**每路一个线程**是为了让一路卡住不拖死另一路。
+def clear_previews() -> None:
+    """Remove old preview files (does not unregister sources)."""
+    with _preview_lock:
+        for name in PREVIEW_NAMES:
+            try:
+                os.remove(_pv_path(name))
+            except OSError:
+                pass
 
-    2026-10-18 实测教训：两路写在同一个循环里时，front 的 `cap.read()` 一卡，
-    wrist 也跟着停（缩略图停在 23 秒前）。分开跑之后互不影响。
 
-    自计时（按 interval 补足剩余时间）而不是固定 sleep：编解码本身要 5~10 ms，
-    固定 sleep 会让实际帧率越跑越慢。
-    """
-    import cv2
-
-    params = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
-    path = _pv_path(name)
-    while True:
-        t0 = time.perf_counter()
-        try:
-            img = fn()
-            if img is not None:
-                h, w = img.shape[:2]
-                if w > width:
-                    img = cv2.resize(img, (width, max(1, int(h * width / w))),
-                                     interpolation=cv2.INTER_AREA)
-                ok, buf = cv2.imencode(".jpg", img, params)
-                if ok:
-                    tmp = path + ".tmp"
-                    with open(tmp, "wb") as f:
-                        f.write(buf.tobytes())
-                    os.replace(tmp, path)
-        except Exception:  # noqa: BLE001
-            pass
-        rest = interval_s - (time.perf_counter() - t0)
-        if rest > 0:
-            time.sleep(rest)
+def _pv_one(name: str, interval_s: float, width: int, quality: int) -> None:
+    try:
+        import cv2
+        params = [int(cv2.IMWRITE_JPEG_QUALITY),quality]
+        path = _pv_path(name)
+        while True:
+            with _preview_lock:
+                fn = _preview_hooks.get(name)
+                if fn is None:
+                    _preview_workers.pop(name,None)
+                    return
+            t0 = time.perf_counter()
+            try:
+                img = fn()
+                if img is not None:
+                    h,w = img.shape[:2]
+                    if w > width:
+                        img = cv2.resize(img,(width,max(1,int(h*width/w))),interpolation=cv2.INTER_AREA)
+                    ok,buf = cv2.imencode(".jpg",img,params)
+                    if ok:
+                        # Do not publish an image from a removed/replaced source.
+                        with _preview_lock:
+                            if _preview_hooks.get(name) is fn:
+                                tmp = path+".tmp"
+                                with open(tmp,"wb") as f:
+                                    f.write(buf.tobytes())
+                                os.replace(tmp,path)
+            except Exception:
+                pass
+            finally:
+                del fn
+            rest = interval_s-(time.perf_counter()-t0)
+            if rest>0:
+                time.sleep(rest)
+    finally:
+        with _preview_lock:
+            if _preview_workers.get(name) is threading.current_thread():
+                _preview_workers.pop(name,None)
 
 
 def start_preview(interval_s: float = 0.04, width: int = 480, quality: int = 65) -> bool:
-    """起缩略图泵（每路一个守护线程，幂等）。没有注册任何来源时返回 False。"""
-    global _preview_started
-    if _preview_started or not _preview_hooks:
-        return False
-    _preview_started = True
-    for name, fn in list(_preview_hooks.items()):
-        threading.Thread(target=_pv_one, args=(name, fn, interval_s, width, quality),
-                         name=f"h723-pv-{name}", daemon=True).start()
-    # 告诉页面"现在出图有多快"，它据此决定轮询间隔（录制中 2 Hz / 预览 25 Hz）
-    with _lock:
-        _d["preview_hz"] = round(1.0 / max(interval_s, 0.01), 2)
-        _persist()
-    return True
-
+    """Start missing preview workers; existing workers read the current hook."""
+    started = False
+    with _preview_lock:
+        for name in _preview_hooks:
+            if name in _preview_workers:
+                continue
+            worker=threading.Thread(target=_pv_one,args=(name,interval_s,width,quality),
+                                    name=f"h723-pv-{name}",daemon=True)
+            _preview_workers[name]=worker
+            try:
+                worker.start()
+            except BaseException:
+                _preview_workers.pop(name,None)
+                raise
+            started=True
+    if started:
+        with _lock:
+            _d["preview_hz"]=round(1.0/max(interval_s,.01),2)
+            _persist()
+    return started
 
 
 # ---------------------------------------------------------------- 网页

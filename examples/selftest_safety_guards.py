@@ -39,6 +39,7 @@ from lerobot_arm_h723.arm_h723_follower import (  # noqa: E402
     ArmH723FollowerConfig,
 )
 from lerobot_arm_h723.arm_h723_leader import ArmH723Leader, ArmH723LeaderConfig  # noqa: E402
+from lerobot.utils.errors import DeviceNotConnectedError
 
 OK, FAIL, RESIDUAL = [], [], []
 
@@ -123,7 +124,7 @@ FOLLOWER_ANGLES = [0.05, -0.10, 0.15, 0.20, 0.25, 0.30]
 
 
 def leader_frame(angles=LEADER_ANGLES, locked=1) -> bytes:
-    payload = struct.pack("<6i", *[int(round(a * 10000)) for a in angles]) + bytes([locked])
+    payload = struct.pack("<"+"i"*len(angles), *[int(round(a * 10000)) for a in angles]) + bytes([locked])
     return F.build_frame(F.ID_LEADER_UP, payload)
 
 
@@ -175,7 +176,7 @@ print("=" * 100)
 
 # ---- A1 主臂 get_action：一帧都没有 ----
 FEEDERS["FAKE_LEADER_EMPTY"] = lambda: b""
-ld = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_EMPTY", connect_timeout_s=0.3))
+ld = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_EMPTY", connect_timeout_s=0.3))
 ld.connect()
 try:
     got = ld.get_action()
@@ -203,27 +204,30 @@ except Exception as e:  # noqa: BLE001
 fb.disconnect()
 
 # ==========================================================================================
-# 修复 1 的另一半：曾经收到过、只是暂时过期 ⇒ 沿用上次值（不报错）
+# 修复 1 的另一半：主臂过期拒绝动作；从臂观测保留原诊断行为
 # ==========================================================================================
 print()
 print("=" * 100)
-print("  修复 1（后半）：曾经收到过真实帧、之后暂时没有 ⇒ 沿用上次真实值，不中断采集")
+print("  修复 1（后半）：主臂过期拒绝动作，从臂观测缓存仅保留原诊断行为")
 print("=" * 100)
 
 FEEDERS["FAKE_LEADER_ONCE"] = one_shot(leader_frame())
-ld2 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_ONCE", connect_timeout_s=1.0))
+ld2 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_ONCE", connect_timeout_s=1.0))
 ld2.connect()
 time.sleep(0.02)         # 帧刚到时读一次（age < max_stale_s）⇒ 成功解码
 a1 = ld2.get_action()
 time.sleep(0.45)         # 超过 max_stale_s(0.2)
-a2 = ld2.get_action()
-same = all(abs(a1[k] - a2[k]) < 1e-9 for k in a1)
-check("B1 主臂：过期后沿用上次真实读数（不报错）", same and abs(a2["joint_1.pos"] - 0.10) < 1e-6,
-      "上次 %s 过期后 %+0.4f" % (round(a1["joint_1.pos"], 4), a2["joint_1.pos"]))
+try:
+    ld2.get_action()
+except DeviceNotConnectedError:
+    check("B1 stale leader refuses action", True)
+else:
+    check("B1 stale leader refuses action", False)
+
 ld2.disconnect()
 
 FEEDERS["FAKE_FOLLOWER_ONCE"] = one_shot(follower_frame())
-fb2 = ArmH723Follower(ArmH723FollowerConfig(port="FAKE_FOLLOWER_ONCE", connect_timeout_s=1.0))
+fb2 = ArmH723Follower(ArmH723FollowerConfig(port="FAKE_FOLLOWER_ONCE", connect_timeout_s=1.0, hold_last_on_stale=True))
 fb2.connect()
 time.sleep(0.02)
 o1 = fb2.get_observation()
@@ -236,27 +240,32 @@ check("B2 从臂：过期后沿用上次真实观测（不报错）", same,
 # ---- B4 ★ stale 回退必须给【测量值】，不能给 send_feedback 写进 _last_action 的【目标值】 ----
 #   背景：`send_feedback` 会把 _last_action 覆盖成目标值；若 stale 回退读的是 _last_action，
 #   就会把"我们想让它去的位置"当成"它现在在哪"报出去（观测/数据集都会错）。
-FEEDERS["FAKE_LEADER_B4"] = one_shot(leader_frame())          # 测量值 = LEADER_ANGLES
-ldB4 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_B4", connect_timeout_s=1.0))
+FEEDERS["FAKE_LEADER_B4"] = one_shot(leader_frame(angles=[*LEADER_ANGLES[:6],0.8]))          # current seven-channel frame
+ldB4 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_B4", connect_timeout_s=1.0))
 ldB4.connect()
 time.sleep(0.02)
 m1 = ldB4.get_action()                                        # 成功解码一次 → _last_measured
-ldB4.send_feedback({f"joint_{i}.pos": 0.77 for i in range(1, 7)})   # 写一个完全不同的"目标"
+ldB4.send_feedback({f"joint_{i}.pos": (-0.77 if i==2 else 0.77) for i in range(1, 7)})   # 写一个完全不同的"目标"
 time.sleep(0.45)                                              # 超过 max_stale_s
-m2 = ldB4.get_action()
-meas_kept = abs(m2["joint_1.pos"] - m1["joint_1.pos"]) < 1e-9
-tgt_leaked = abs(m2["joint_1.pos"] - 0.77) < 1e-9
-check("B4 主臂：stale 回退给的是【测量值】而非 send_feedback 写的目标值",
-      meas_kept and not tgt_leaked,
-      "测量 %+0.4f → 过期后 %+0.4f（目标值 0.77 %s）"
-      % (m1["joint_1.pos"], m2["joint_1.pos"], "泄漏了！" if tgt_leaked else "未泄漏 ✓"))
+try:
+    ldB4.get_action()
+except DeviceNotConnectedError:
+    check("B4 stale leader does not leak measured or commanded action", True)
+else:
+    check("B4 stale leader does not leak measured or commanded action", False)
+
 ldB4.disconnect()
 
-# ---- B3 有观测时正常下发 ----
-ser_f = fb2.link._ser  # type: ignore[union-attr]
-fb2.send_action({f"joint_{i}.pos": 0.11 for i in range(1, 7)})
-check("B3 从臂：有观测时正常下发 0x21", F.ID_FOLLOWER_TARGET in ids_written(ser_f),
-      "写出帧 ID=%s" % [hex(i) for i in sorted(set(ids_written(ser_f)))])
+# ---- B3 cached observation is diagnostic only ----
+ser_f = fb2.link._ser
+before = len(frames_written(ser_f))
+try:
+    fb2.send_action({f"joint_{i}.pos": 0.11 for i in range(1, 7)})
+except DeviceNotConnectedError:
+    check("B3 cached follower observation cannot authorize 0x21", len(frames_written(ser_f)) == before)
+else:
+    check("B3 cached follower observation cannot authorize 0x21", False)
+
 fb2.disconnect()
 
 # ==========================================================================================
@@ -272,7 +281,7 @@ print("  `hold_last_on_stale` 分支，返回 _last_action / _last_obs 的初值
 print("  会让健康的从臂奔向零位。现已改成判「是否成功解码过」，本项防止它回来。")
 
 FEEDERS["FAKE_LEADER_STALE"] = one_shot(leader_frame())
-ld3 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_STALE", connect_timeout_s=1.0))
+ld3 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_STALE", connect_timeout_s=1.0))
 ld3.connect()
 time.sleep(0.5)          # 帧已在 0.15s 到达；再等 0.5s 使它过期，且从未调用过 get_action
 try:
@@ -318,7 +327,7 @@ print("=" * 100)
 
 # ---- D1 未使能过（例如人手按 PA15 锁定的）⇒ 只发 HOLD，不发 0x62 ----
 FEEDERS["FAKE_LEADER_D1"] = one_shot(leader_frame(locked=0))
-ld4 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_D1", connect_timeout_s=1.0))
+ld4 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D1", connect_timeout_s=1.0))
 ld4.connect()
 time.sleep(0.2)
 ser4 = ld4.link._ser  # type: ignore[union-attr]
@@ -330,8 +339,8 @@ check("D2 未使能过：不去动「按键锁定」的状态（不发 0x62）",
       "写出 %s" % [hex(i) for i in sorted(set(ids4))])
 
 # ---- D3 本程序使能过 ⇒ 发 HOLD + 撤销扭矩 ----
-FEEDERS["FAKE_LEADER_D3"] = one_shot(leader_frame(locked=0))
-ld5 = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_D3", connect_timeout_s=1.0))
+FEEDERS["FAKE_LEADER_D3"] = one_shot(leader_frame(angles=[*LEADER_ANGLES[:6],0.8],locked=0))
+ld5 = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D3", connect_timeout_s=1.0, max_stale_s=1.0))
 ld5.connect()
 time.sleep(0.2)
 ld5.enable_torque()
@@ -348,8 +357,8 @@ check("D4 默认（release=False）：使能后 disconnect 只发 HOLD、不去�
       "0x62 序列 %s" % [d.hex() for d in en5])
 
 # ---- D4b 显式把 release 打开 ⇒ 才撤销扭矩 ----
-FEEDERS["FAKE_LEADER_D4B"] = one_shot(leader_frame(locked=0))
-ld5b = ArmH723Leader(ArmH723LeaderConfig(port="FAKE_LEADER_D4B", connect_timeout_s=1.0,
+FEEDERS["FAKE_LEADER_D4B"] = one_shot(leader_frame(angles=[*LEADER_ANGLES[:6],0.8],locked=0))
+ld5b = ArmH723Leader(ArmH723LeaderConfig(joint_names=[f"joint_{i}" for i in range(1,7)], port="FAKE_LEADER_D4B", connect_timeout_s=1.0, max_stale_s=1.0,
                                          release_torque_on_disconnect=True))
 ld5b.connect()
 time.sleep(0.2)
@@ -361,22 +370,38 @@ check("D4b 显式 release=True：disconnect 发 0x62=0（交还人手自由拖�
       len(en5b) >= 2 and en5b[0] == b"\x01" and en5b[-1] == b"\x00",
       "0x62 序列 %s" % [d.hex() for d in en5b])
 
-# ---- D5 从臂 disconnect：补发「目标 = 当前位置」 ----
-FEEDERS["FAKE_FOLLOWER_D5"] = one_shot(follower_frame())
-fb5 = ArmH723Follower(ArmH723FollowerConfig(port="FAKE_FOLLOWER_D5", connect_timeout_s=1.0))
-fb5.connect()
-time.sleep(0.02)
-obs5 = fb5.get_observation()
-ser5b = fb5.link._ser  # type: ignore[union-attr]
-fb5.disconnect()
-tg = [d for n, d in frames_written(ser5b) if n == F.ID_FOLLOWER_TARGET]
-if tg:
-    vals = struct.unpack("<6i", tg[-1][:24])
-    want = [int(round(obs5[f"joint_{i}.pos"] * 10000)) for i in range(1, 7)]
-    check("D5 从臂 disconnect：补发「目标 = 当前位置」", list(vals) == want,
-          "帧 %s / 期望 %s" % (list(vals), want))
-else:
-    check("D5 从臂 disconnect：补发「目标 = 当前位置」", False, "一帧都没发")
+# ---- D5-D7: graceful close vs lost communication ----
+for mode, grip_action, expected in (("binary", 1.0, -40), ("torque", -0.6, -60)):
+    port = "FAKE_FOLLOWER_CLOSE_" + mode
+    FEEDERS[port] = one_shot(follower_frame(grip=1))
+    fb5 = ArmH723Follower(ArmH723FollowerConfig(port=port, connect_timeout_s=1.0,
+                                                use_gripper=True, gripper_control=mode))
+    fb5.connect()
+    obs5 = fb5.get_observation()
+    fb5.send_action({**{f"joint_{i}.pos": 0.2 for i in range(1,7)}, "gripper.pos": grip_action})
+    ser = fb5.link._ser
+    before = len(frames_written(ser))
+    fb5.disconnect(hold_position=True)
+    tg = [d for n,d in frames_written(ser)[before:] if n == F.ID_FOLLOWER_TARGET]
+    want = [int(round(obs5[f"joint_{i}.pos"]*10000)) for i in range(1,7)]
+    check("D5 fresh close preserves signed effort " + mode,
+          len(tg)==1 and list(struct.unpack("<6i",tg[0][:24]))==want
+          and struct.unpack("b",tg[0][24:25])[0]==expected, str(tg))
+
+for case in ("stale", "no_command"):
+    port = "FAKE_FOLLOWER_CLOSE_" + case
+    FEEDERS[port] = one_shot(follower_frame())
+    fb5 = ArmH723Follower(ArmH723FollowerConfig(port=port, connect_timeout_s=1.0))
+    fb5.connect()
+    fb5.get_observation()
+    if case == "stale":
+        fb5.send_action({f"joint_{i}.pos": 0.2 for i in range(1,7)})
+        fb5.last_frame_mono -= fb5.config.max_stale_s + 1
+    ser = fb5.link._ser
+    before = len(frames_written(ser))
+    fb5.disconnect(hold_position=True)
+    check("D6/D7 no synthesized target on close: " + case,
+          len(frames_written(ser))==before, "")
 
 # ==========================================================================================
 # 修复 3：不接相机时不能把 cv2 拉进来

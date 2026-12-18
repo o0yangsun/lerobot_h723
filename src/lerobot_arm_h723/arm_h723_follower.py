@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
+from numbers import Real
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -181,7 +182,8 @@ class ArmH723FollowerConfig(RobotConfig):
 
     # ── 读取 ──
     max_stale_s: float = 0.3
-    hold_last_on_stale: bool = True
+    # Legacy diagnostic cache opt-in; never authorizes motion after loss.
+    hold_last_on_stale: bool = False
 
     # ── 相机（预留两个位置）──
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
@@ -279,6 +281,8 @@ class ArmH723Follower(Robot):
             names = list(JOINT_NAMES_6)
             if config.use_gripper:
                 names.append(GRIPPER_NAME)
+        if names not in (JOINT_NAMES_6, [*JOINT_NAMES_6, GRIPPER_NAME]):
+            raise ValueError("Joint names must follow the six fixed wire channels, optionally gripper last")
         self.joint_names = names
 
         # 前 6 路走 0x21 的关节数组；夹爪走独立字节
@@ -316,6 +320,8 @@ class ArmH723Follower(Robot):
                 "请开 use_gripper=True，或在 joint_names 里带上 'gripper'"
             )
 
+        self._validate_numeric_config()
+
         # ---- 回巢参数校验（fail fast，别等到 episode 结束要回巢时才发现拼错）----
         if config.home_gripper not in ("hold", "free", "open", "close"):
             raise ValueError(
@@ -327,7 +333,7 @@ class ArmH723Follower(Robot):
                 "home_speed_deg_s 必须落在 (0, 60]（从臂裸能力约 34°/s，"
                 f"给太大等于让它全速冲），收到 {config.home_speed_deg_s!r}"
             )
-        if float(config.home_fps) <= 0.0:
+        if not math.isfinite(config.home_fps) or float(config.home_fps) <= 0.0:
             raise ValueError(f"home_fps 必须 > 0，收到 {config.home_fps!r}")
         self._home_target_rad: list[float] | None = None
         if config.home_target_deg_csv:
@@ -338,6 +344,8 @@ class ArmH723Follower(Robot):
                     f"收到 {len(raw)} 个：{config.home_target_deg_csv!r}"
                 )
             self._home_target_rad = [math.radians(float(x)) for x in raw]
+            if not all(math.isfinite(x) for x in self._home_target_rad):
+                raise ValueError("home target must be finite")
         # 「巢位」= 第一条 episode 开始时的实测姿态（见 get_observation 里的捕获点）
         self._nest_rad: list[float] | None = None
         self._nest_pending: bool = False
@@ -355,6 +363,7 @@ class ArmH723Follower(Robot):
         self._last_cmd_rad: list[float] = [0.0] * FOLLOWER_WIRE_JOINTS
         self._last_cmd_gripper: int = GRIPPER_OPEN
         self._has_obs = False
+        self._has_cmd = False
         self._warned_missing_key = False
         # 跟差告警的限频时间戳（见 send_action）
         self._lag_warn_at: float = 0.0
@@ -364,6 +373,7 @@ class ArmH723Follower(Robot):
         # 注意语义与主臂不同：0x20 断了**不会**让从臂停住（目标来自主臂），
         # 但它会让 observation.state 卡住不动 ⇒ 污染数据集，必须能事后查出来。
         self._stale_since: float | None = None
+        self._motion_fault = False
 
         # ---------- 映射 ----------
         self.joint_map = self._build_mapping()
@@ -378,8 +388,48 @@ class ArmH723Follower(Robot):
 
         # ---------- 相机（预留）----------
         self.cameras = make_cameras_from_configs(self._build_camera_configs())
+        self._preview_bindings = {}
 
     # ------------------------------------------------------------------ 内部
+    @staticmethod
+    def _finite_number(value, label: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise ValueError(f"{label}: expected real scalar")
+        try:
+            value = float(value)
+        except (OverflowError, ValueError) as e:
+            raise ValueError(f"{label}: invalid scalar") from e
+        if not math.isfinite(value):
+            raise ValueError(f"{label}: non-finite value")
+        return value
+
+    def _validate_numeric_config(self) -> None:
+        cfg = self.config
+        num = self._finite_number
+        if len(cfg.feedback_sign) != 6 or any(num(v,"feedback_sign") not in (-1,1) for v in cfg.feedback_sign):
+            raise ValueError("feedback_sign must contain six signs +/-1")
+        if num(cfg.max_stale_s,"max_stale_s") <= 0:
+            raise ValueError("max_stale_s must be positive")
+        if not 0 <= num(cfg.gripper_close_above,"gripper_close_above") <= 1:
+            raise ValueError("gripper threshold outside normalized range")
+        cap = cfg.max_relative_target
+        if cap is not None:
+            caps = cap if isinstance(cap,dict) else {n:cap for n in self.wire_joints}
+            for name,value in caps.items():
+                if name not in self.wire_joints or num(value,"relative cap") < 0:
+                    raise ValueError("invalid relative cap channel/value")
+        for name,bounds in (cfg.joint_soft_limits_deg or {}).items():
+            if name not in self.wire_joints or len(bounds)!=2:
+                raise ValueError("invalid soft limit channel/shape")
+            if num(bounds[0],"lower limit") > num(bounds[1],"upper limit"):
+                raise ValueError("reversed soft limits")
+        for name,values in (cfg.mapping_inline or {}).items():
+            if name not in self.wire_joints or len(values)!=2:
+                raise ValueError("invalid inline calibration channel/shape")
+            if abs(num(values[0],"mapping slope")) < 1e-9:
+                raise ValueError("noninvertible mapping slope")
+            num(values[1],"mapping offset")
+
     def _build_mapping(self) -> JointMapSet:
         cfg = self.config
         if cfg.mapping_inline:
@@ -394,14 +444,17 @@ class ArmH723Follower(Robot):
             )
             if path.is_file():
                 js = JointMapSet.load(path)
+                if set(js.maps) != set(self.wire_joints):
+                    raise ValueError("Affine file requires exactly six explicit joint calibrations")
+                for name,m in js.maps.items():
+                    if abs(self._finite_number(m.a,name)) < 1e-9:
+                        raise ValueError("noninvertible mapping slope")
+                    self._finite_number(m.b,name)
                 logger.info("已加载主从映射标定：%s\n%s", path, js.describe())
                 return js
-            logger.warning(
-                "mapping_mode=affine 但找不到标定文件 %s —— 退化为 passthrough（恒等映射）。"
-                "请先跑 examples/calibrate_mapping.py 生成它。",
-                path,
-            )
-            return JointMapSet.passthrough(self.wire_joints)
+            raise FileNotFoundError(f"mapping_mode=affine requires calibration file: {path}")
+        if cfg.mapping_mode != "passthrough":
+            raise ValueError(f"Unknown mapping_mode: {cfg.mapping_mode!r}")
         return JointMapSet.passthrough(self.wire_joints)
 
     def _build_camera_configs(self) -> dict[str, CameraConfig]:
@@ -539,6 +592,7 @@ class ArmH723Follower(Robot):
                     return _rotate_image(c.read_latest(), r)
 
                 status.set_preview(short, _grab)
+                self._preview_bindings[short] = _grab
             # ★ 录制中刻意压到 ~2 Hz / 380px：缩略图编解码要占 GIL，
             #   而控制循环只有 40 ms 的预算（刚为 25 Hz 调过一轮），不能抢。
             #   想看清楚画面请用 `tools/status_web.py --preview`（那时没有控制循环）。
@@ -548,48 +602,74 @@ class ArmH723Follower(Robot):
             logger.debug("%s 注册相机预览失败（忽略）：%s", self, e)
 
     def connect(self, calibrate: bool = True) -> None:
-        if self.link is not None:
+        if self.link is not None or any(cam.is_connected for cam in self.cameras.values()):
             raise DeviceAlreadyConnectedError(f"{self} 已连接")
 
-        self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
-        for cam in self.cameras.values():
-            cam.connect()
-        self._register_camera_previews()
-        self.configure()
-
-        deadline = time.perf_counter() + self.config.connect_timeout_s
-        while time.perf_counter() < deadline:
-            if self.link.latest(ID_FOLLOWER_UP) is not None:
-                break
-            time.sleep(0.05)
-
-        if self.link.latest(ID_FOLLOWER_UP) is None:
-            logger.warning(
-                "%s 已打开 %s，但 %.1fs 内没收到 0x20 帧。请检查：① 车端 USB 是否插好 "
-                "② 串口号 ③ 车端 TransmissionTask 是否在跑 ArmJointDataPack()",
-                self,
-                self.config.port,
-                self.config.connect_timeout_s,
-            )
-        else:
-            logger.info("%s 已连接（%.1f Hz 上报，%d 路）", self, self.link.rx_hz(ID_FOLLOWER_UP), len(self.joint_names))
-
-        logger.warning(
-            "⚠️ 请确认车端 sw3 已拨到【上位机/PC 档】、sw1 已拨到【使能】—— "
-            "这两件事 PC 侧控制不了，没拨对时本类会正常发数据但从臂不会动。"
-        )
-
-        # ★ 回巢的「巢位」在这里**只做标记**，真正的捕获放在第一次 get_observation()
-        #   —— 因为 connect() 只是等到"有帧"，并没有解码过姿态。第一条 episode 的
-        #   第一次观测 = 你开录时臂所在的位置，正是"巢"该有的语义。
+        # A previous USB session cannot authorize motion in a new one.
+        self._has_obs = False
+        self._has_cmd = False
+        self.last_frame_mono = 0.0
+        self._stale_since = None
+        self._motion_fault = False
+        self._last_obs_raw_rad = [0.0]*FOLLOWER_WIRE_JOINTS
+        self._last_obs_pos_rad = [0.0]*FOLLOWER_WIRE_JOINTS
+        self._last_obs_gripper = GRIPPER_OPEN
+        self._last_obs_gripper_rad = None
+        self._last_obs_gripper_tor = None
+        self._last_cmd_rad = [0.0]*FOLLOWER_WIRE_JOINTS
+        self._last_cmd_gripper = GRIPPER_OPEN
         self._nest_rad = None
-        self._nest_pending = bool(self.config.home_on_episode_end)
-        if self._nest_pending:
-            logger.info(
-                "%s 回巢已启用（速度 %.0f°/s，夹爪 %s）；巢位将取【第一条 episode 开始时的"
-                "实测姿态】。要固定巢位请设 home_target_deg_csv。",
-                self, self.config.home_speed_deg_s, self.config.home_gripper,
+        self._nest_pending = False
+        try:
+            self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name,
+                                   rx_gap_timeout_s=self.config.max_stale_s)
+            for cam in self.cameras.values():
+                cam.connect()
+            self.configure()
+
+            deadline = time.perf_counter() + self.config.connect_timeout_s
+            while time.perf_counter() < deadline:
+                if self.link.latest(ID_FOLLOWER_UP) is not None:
+                    break
+                time.sleep(0.05)
+
+            if self.link.latest(ID_FOLLOWER_UP) is None:
+                logger.warning(
+                    "%s 已打开 %s，但 %.1fs 内没收到 0x20 帧。请检查：① 车端 USB 是否插好 "
+                    "② 串口号 ③ 车端 TransmissionTask 是否在跑 ArmJointDataPack()",
+                    self,
+                    self.config.port,
+                    self.config.connect_timeout_s,
+                )
+            else:
+                logger.info("%s 已连接（%.1f Hz 上报，%d 路）", self, self.link.rx_hz(ID_FOLLOWER_UP), len(self.joint_names))
+
+            logger.warning(
+                "⚠️ 请确认车端 sw3 已拨到【上位机/PC 档】、sw1 已拨到【使能】—— "
+                "这两件事 PC 侧控制不了，没拨对时本类会正常发数据但从臂不会动。"
             )
+
+            # ★ 回巢的「巢位」在这里**只做标记**，真正的捕获放在第一次 get_observation()
+            #   —— 因为 connect() 只是等到"有帧"，并没有解码过姿态。第一条 episode 的
+            #   第一次观测 = 你开录时臂所在的位置，正是"巢"该有的语义。
+            self._nest_rad = None
+            self._nest_pending = bool(self.config.home_on_episode_end)
+            if self._nest_pending:
+                logger.info(
+                    "%s 回巢已启用（速度 %.0f°/s，夹爪 %s）；巢位将取【第一条 episode 开始时的"
+                    "实测姿态】。要固定巢位请设 home_target_deg_csv。",
+                    self, self.config.home_speed_deg_s, self.config.home_gripper,
+                )
+            if not self.link.is_open:
+                raise OSError("Serial transport fault during connection")
+            self._register_camera_previews()
+        except BaseException:
+            # Rollback only: never invoke motion/hold/enable cleanup.
+            try:
+                self._release_resources()
+            except Exception:
+                logger.exception("%s startup rollback incomplete; explicit cleanup required", self)
+            raise
 
     @property
     def is_calibrated(self) -> bool:
@@ -607,40 +687,103 @@ class ArmH723Follower(Robot):
         # 且都是 volatile，调试器可在线改 —— PC 侧不做写配置，避免两处参数打架。
         pass
 
-    def disconnect(self) -> None:
+    def _release_resources(self) -> None:
+        errors = []
+        for name,fn in self._preview_bindings.items():
+            status.remove_preview(name,fn)
+        self._preview_bindings.clear()
+        if self.link is not None:
+            try:
+                self.link.close()
+            except Exception as e:
+                errors.append(e)
+            else:
+                self.link = None
+        for cam in self.cameras.values():
+            try:
+                if cam.is_connected:
+                    cam.disconnect()
+            except Exception as e:
+                errors.append(e)
+        if errors:
+            raise ExceptionGroup("Follower resource cleanup incomplete",errors)
+
+    def disconnect(self, *, hold_position: bool = False) -> None:
+        """Close without replacing the vehicle command by default.
+
+        Upstream calls this in finally on both normal exit and link loss.
+        An explicit, supervised graceful close may request the previous
+        fresh-position hold behavior via hold_position=True.
+        """
         if self.link is None:
+            self._release_resources()
             return
-        # ⚠️ 本链路的「停发」不是刹车：车端固件会把【最后写入的目标】一直重发给电机
-        #   （DMmotor_task.c:476-485，1 kHz 无条件执行）。若此刻还没走到那个目标，
-        #   断开后它会继续走完。
-        #   ⇒ 断开前补发一帧「目标 = 当前位置（目标帧）」把终点钉在这里。
-        #      因为固件会持续重发该目标，只发一帧就够，之后无需再管。
-        #   （等价于主臂侧的 0x63 HOLD，见 arm_h723_leader.disconnect 的注释。）
+        # Graceful close differs from an unexpected communication outage.
+        # Preserve the existing current-position hold only with a fresh decoded
+        # observation and a command sent during this session. Never turn the
+        # 0/1 feedback state into a signed gripper effort command.
         try:
-            if self._has_obs:
+            age = time.perf_counter() - self.last_frame_mono
+            if (hold_position and not self._motion_fault and self._has_obs and self._has_cmd and self.last_frame_mono > 0
+                    and 0 <= age <= self.config.max_stale_s):
+                self._require_motion_feedback()
                 self.link.send(
                     build_frame(
                         ID_FOLLOWER_TARGET,
                         encode_follower_target(
                             list(self._last_obs_pos_rad),
-                            gripper=self._last_obs_gripper,
+                            gripper=self._last_cmd_gripper,
                             control_state=self.config.control_state,
                             process_state=self.config.pc_ctrl_process_state,
                         ),
                     )
                 )
-                time.sleep(0.05)   # 给固件一点时间把这一帧解析进 receive_pc_cmd_arm_msg_data
-                logger.debug("%s disconnect：已下发「保持在当前位置」", self)
+                time.sleep(0.05)
+                logger.debug("%s disconnect: fresh position hold; preserve last sent gripper command", self)
+            else:
+                logger.warning("%s disconnect: no explicit fresh hold requested/available; leave firmware cache unchanged", self)
         except Exception as e:  # noqa: BLE001
-            logger.warning("%s disconnect 时下发「保持在当前位置」失败：%s", self, e)
-        self.link.close()
-        self.link = None
-        for cam in self.cameras.values():
-            if cam.is_connected:
-                cam.disconnect()
+            logger.warning("%s disconnect hold failed: %s", self, e)
+        self._release_resources()
         logger.info("%s 已断开", self)
 
     # ------------------------------------------------------------------ 读
+    def _feedback_fault(self, reason: str) -> None:
+        if not self._motion_fault:
+            logger.warning("%s follower feedback fault: %s; motion latched", self, reason)
+        self._motion_fault = True
+        if self._stale_since is None:
+            self._stale_since = time.perf_counter()
+        raise DeviceNotConnectedError(f"{self} {reason}; motion latched")
+
+    def _fresh_feedback(self):
+        if self.link is None or not self.link.is_open:
+            self._feedback_fault("follower link closed")
+        got = self.link.latest(ID_FOLLOWER_UP)
+        if got is None:
+            self._feedback_fault("missing 0x20")
+        ts, data = got
+        age = time.perf_counter() - ts
+        limit = self.config.max_stale_s
+        if not math.isfinite(age) or age < 0 or not math.isfinite(limit) or limit <= 0 or age > limit:
+            self._feedback_fault("stale or invalid 0x20 timestamp")
+        try:
+            up = decode_follower_uplink(data)
+        except ValueError:
+            self._feedback_fault("invalid 0x20 payload")
+        if self.has_gripper and self.config.gripper_obs_source == "real" and up.gripper_pos_rad is None:
+            self._feedback_fault("0x20 missing required gripper measurement")
+        return ts, up
+
+    def _require_motion_feedback(self) -> None:
+        if self._motion_fault:
+            raise DeviceNotConnectedError(f"{self} follower motion latched; supervised restart required")
+        ts, _ = self._fresh_feedback()
+        age = time.perf_counter() - self.last_frame_mono
+        if (not self._has_obs or not math.isfinite(age) or age < 0
+                or age > self.config.max_stale_s or self.last_frame_mono > ts):
+            self._feedback_fault("no recent decoded follower observation")
+
     def get_observation(self) -> RobotObservation:
         if self.link is None:
             raise DeviceNotConnectedError(f"{self} 未连接")
@@ -648,51 +791,13 @@ class ArmH723Follower(Robot):
 
         obs_dict: RobotObservation = {}
 
-        got = self.link.latest(ID_FOLLOWER_UP)
-        if got is None:
-            # ★ 从未收到过帧 ⇒ **必须报错，不能返回全 0 观测**。
-            #   全 0 会同时污染两件事：① 数据集里的 observation.state 变成假的；
-            #   ② 相对限幅的基准被设成 0（于是第一帧的限幅完全失效）。
-            #   "沿用上次值"只在确实有过一次真实读数时才有意义。
-            raise DeviceNotConnectedError(
-                f"{self} 还没收到任何 0x20 帧 —— 拒绝返回全 0 观测。请检查：车端串口/USB、"
-                "TransmissionTask 是否在跑 ArmJointDataPack()、串口号是否与主臂搞反。"
-            )
-
-        age = time.perf_counter() - got[0]
-        if age > self.config.max_stale_s:
-            if not self.config.hold_last_on_stale:
-                raise DeviceNotConnectedError(f"{self} 收不到有效的 0x20 帧（已过期 {age * 1e3:.0f} ms）")
-            # ★★ 与主臂侧同一处补丁：**收到过帧 ≠ 成功解码过**。
-            #   若这一帧在第一次读之前就已过期，下面的"沿用上次值"会返回
-            #   _last_obs_pos_rad 的初值 = 全 0，于是数据集里的 observation.state
-            #   与相对限幅基准都变成假的（0）。
-            #   ⇒ 判据用 _has_obs（只在成功解码时置 True），而不是"帧是否存在"。
-            if not self._has_obs:
-                raise DeviceNotConnectedError(
-                    f"{self} 收到过 0x20 帧但从未成功解码（第一次读时已过期 {age * 1e3:.0f} ms）"
-                    " —— 拒绝返回全 0 观测（会污染数据集 state，并让相对限幅基准失效）。"
-                    "请检查车端是否稳定上报，或把 max_stale_s 调大。"
-                )
-            # ★ 提到 WARNING 并只在断流开始/结束各打一条。
-            #   语义提醒：0x20（车端→PC 反馈）断了**不会**让从臂停住 ——
-            #   目标是主臂给的。它坏的是 observation.state（卡住不动）⇒ 污染数据集。
-            #   所以"从臂不动"若是真的，问题在主臂侧或从臂执行侧，不在这里。
-            if self._stale_since is None:
-                self._stale_since = time.perf_counter()
-                logger.warning(
-                    "%s ★反馈断流开始：已 %.0f ms 没收到新的 0x20（阈值 %.0f ms）"
-                    " ⇒ observation.state 会冻结在上一帧，采到的数据不可信。",
-                    self, age * 1e3, self.config.max_stale_s * 1e3,
-                )
+        try:
+            ts, up = self._fresh_feedback()
+        except DeviceNotConnectedError:
+            # Explicit diagnostic opt-in only. The motion fault remains latched.
+            if not self.config.hold_last_on_stale or not self._has_obs:
+                raise
         else:
-            # 恢复（之前断流过）
-            if self._stale_since is not None:
-                logger.warning("%s ★反馈断流结束：共 %.2f s",
-                               self, time.perf_counter() - self._stale_since)
-                self._stale_since = None
-            ts, data = got
-            up = decode_follower_uplink(data)
             self.last_frame_mono = ts
             self.rx_count += 1
             # ★ 反馈帧 → 目标帧（J1/J4/J6 反号，见 joints.FOLLOWER_FEEDBACK_SIGN）。
@@ -796,31 +901,27 @@ class ArmH723Follower(Robot):
                 "且缺键时会退化成把从臂拉向零位）。请先调用 get_observation()。"
             )
 
+        self._require_motion_feedback()
         mapping = self.joint_map
         rel_cap = self.config.max_relative_target
         warned_soft = False
 
+        expected = set(self.action_features)
+        if set(action) != expected:
+            raise ValueError(f"Action keys mismatch: missing={expected-set(action)}, unexpected={set(action)-expected}")
+        values = {k:self._finite_number(v,k) for k,v in action.items()}
+        if self.has_gripper:
+            g = values[pos_key(GRIPPER_NAME)]
+            lo = -1.0 if self.config.gripper_control == "torque" else 0.0
+            if not lo <= g <= 1.0:
+                raise ValueError("Gripper action outside normalized range")
+
         targets_rad: list[float] = []
         for i, name in enumerate(self.wire_joints):
             key = pos_key(name)
-            if key in action:
-                raw = float(action[key])
-                if not math.isfinite(raw):
-                    logger.warning("%s 收到非有限值（%s=%r），该路沿用上次命令", self, key, raw)
-                    raw = self._last_cmd_rad[i]
-            else:
-                raw = self._last_cmd_rad[i]
-                if not self._warned_missing_key:
-                    logger.warning(
-                        "%s 的 action 里没有 %s —— 该通道沿用上次命令值（不动）。"
-                        "若主从键名不一致，请检查两侧 joint_names 配置。",
-                        self,
-                        key,
-                    )
-                    self._warned_missing_key = True
-
-            # ② 主 → 从
-            val = mapping.get(name).apply(raw)
+            val = mapping.get(name).apply(values[key])
+            if not math.isfinite(val):
+                raise ValueError(f"{key}: non-finite mapped target")
 
             # ③ 软限位
             val, clamped = self.limits.clamp(name, val)
@@ -832,7 +933,7 @@ class ArmH723Follower(Robot):
             cap = None
             if isinstance(rel_cap, dict):
                 cap = rel_cap.get(name)
-            elif isinstance(rel_cap, float):
+            elif rel_cap is not None:
                 cap = rel_cap
             if cap is not None and self._has_obs:
                 cur = self._last_obs_pos_rad[i]
@@ -842,6 +943,11 @@ class ArmH723Follower(Robot):
                 elif val > hi:
                     val = hi
 
+            # Relative and absolute limits must both hold; do not silently
+            # let the relative clamp undo the absolute clamp.
+            checked, outside = self.limits.clamp(name,val)
+            if outside or not math.isfinite(val):
+                raise ValueError(f"{name}: incompatible relative and absolute limits")
             targets_rad.append(val)
 
         # ★★ 跟差告警（采集时最有用的实时提示）
@@ -887,22 +993,12 @@ class ArmH723Follower(Robot):
         #   2026-10-09 起车端把该字节当【int8 百分比】读。若还发 0/1，
         #   车端会把 1 理解成 1%（张开 0.01 N·m）⇒ 夹爪纹丝不动。线上刻度必须统一。
         if self.has_gripper:
-            gkey = pos_key(GRIPPER_NAME)
+            want = values[pos_key(GRIPPER_NAME)]
             if self.config.gripper_control == "torque":
-                want = float(action[gkey]) if gkey in action else 0.0
-                if math.isnan(want) or math.isinf(want):
-                    want = 0.0
-                want = max(-1.0, min(1.0, want))
                 gripper_cmd = int(round(want * GRIPPER_TORQUE_SCALE))
-            elif gkey in action:
-                want = float(action[gkey])
-                # want ≥ 阈值 ⇒ 判【闭合】⇒ 线上负值（车端"负 = 闭合方向"）
+            else:
                 gripper_cmd = (-self._binary_level if want >= self.config.gripper_close_above
                                else self._binary_level)
-            else:
-                # 缺键：扭矩模式发 0（零状态）；二值模式沿用观测到的状态
-                gripper_cmd = (0 if self.config.gripper_control == "torque"
-                               else gripper_mode_to_wire(self._last_obs_gripper, self._binary_level))
         else:
             gripper_cmd = gripper_mode_to_wire(self._last_obs_gripper, self._binary_level)
 
@@ -912,10 +1008,12 @@ class ArmH723Follower(Robot):
             control_state=self.config.control_state,
             process_state=self.config.pc_ctrl_process_state,
         )
+        self._require_motion_feedback()  # recheck after calculation, immediately before TX
         self.link.send(build_frame(ID_FOLLOWER_TARGET, payload))
 
         self._last_cmd_rad = targets_rad
         self._last_cmd_gripper = gripper_cmd
+        self._has_cmd = True
 
         sent: RobotAction = {pos_key(n): float(v) for n, v in zip(self.wire_joints, targets_rad, strict=True)}
         if self.has_gripper:
@@ -961,6 +1059,12 @@ class ArmH723Follower(Robot):
         policy = self.config.home_gripper
         if policy == "free":
             return None
+        if self.config.gripper_control == "binary":
+            if policy == "open":
+                return 0.0
+            if policy == "close":
+                return 1.0
+            return 1.0 if self._last_cmd_gripper < 0 else 0.0
         if policy == "open":
             return 1.0
         if policy == "close":
@@ -1032,6 +1136,12 @@ class ArmH723Follower(Robot):
             logger.warning("%s 回巢：还没有任何从臂观测 ⇒ 拒绝动作", self)
             return _finish("no_obs")
 
+        try:
+            self.get_observation()
+            self._require_motion_feedback()
+        except DeviceNotConnectedError:
+            return _finish("stale_uplink")
+
         nest = self._resolve_home_target()
         if nest is None:
             return _finish("no_target")
@@ -1056,6 +1166,9 @@ class ArmH723Follower(Robot):
             logger.warning("%s 回巢：映射 a≈0 无法反解（%s）⇒ 放弃回巢", self, "、".join(bad))
             return _finish("mapping_not_invertible")
 
+        if self.has_gripper and (self.config.home_gripper == "free" or
+                                 (self.config.home_gripper == "hold" and not self._has_cmd)):
+            return _finish("review_gripper_policy_unresolved")
         gval = self._home_gripper_value()
         step_deg = float(self.config.home_speed_deg_s) / float(self.config.home_fps)
         period = 1.0 / float(self.config.home_fps)
@@ -1086,6 +1199,7 @@ class ArmH723Follower(Robot):
                     action[pos_key(name)] = float(av)
             if self.has_gripper and gval is not None:
                 action[pos_key(GRIPPER_NAME)] = float(gval)
+            self.get_observation()
             self.send_action(action)
 
         def _wait_settled() -> None:
@@ -1146,8 +1260,11 @@ class ArmH723Follower(Robot):
                                    self, self.config.home_timeout_s)
                     return _finish("timeout")
                 f = k / n_steps
-                _send([anchor[i] + (want[i] - anchor[i]) * f
-                       for i in range(FOLLOWER_WIRE_JOINTS)])
+                try:
+                    _send([anchor[i] + (want[i] - anchor[i]) * f
+                           for i in range(FOLLOWER_WIRE_JOINTS)])
+                except DeviceNotConnectedError:
+                    return _finish("stale_uplink")
                 res["steps"] += 1
                 time.sleep(period)
             anchor = list(want)                 # ★ 下一轮从这里接着走，不回跳
@@ -1156,6 +1273,7 @@ class ArmH723Follower(Robot):
             # ---- 停稳之后复测：此时残差只剩**静态欠量**（真停不到位），补它才对症 ----
             try:
                 self.get_observation()
+                self._require_motion_feedback()
             except Exception as e:              # noqa: BLE001
                 logger.warning("%s 回巢：读观测失败（%s）⇒ 中止", self, e)
                 return _finish("no_obs")
@@ -1184,6 +1302,7 @@ class ArmH723Follower(Robot):
             _send(list(anchor))
             _wait_settled()
             self.get_observation()
+            self._require_motion_feedback()
             res["final_deg"] = [round(math.degrees(v), 2) for v in self._last_obs_pos_rad]
             res["worst_deg"] = round(
                 max(abs(eff[i] - self._last_obs_pos_rad[i])
@@ -1192,7 +1311,8 @@ class ArmH723Follower(Robot):
             res["ok"] = res["worst_deg"] <= float(self.config.home_settle_deg) + 1e-6
         except Exception as e:                  # noqa: BLE001
             logger.warning("%s 回巢收尾失败：%s", self, e)
-            return _finish("finish_failed")
+            res["ok"] = False
+            return _finish("stale_uplink" if self._motion_fault else "finish_failed")
 
         # ★ 2026-10-17 修：原来先打日志、后调 _finish()，而 elapsed_s 是在
         #   _finish() 里才算的 ⇒ 日志永远打 "0.0s"（实测踩到：60 步 / 0.0s）。
@@ -1269,6 +1389,12 @@ class ArmH723Follower(Robot):
         lle = getattr(leader, "link", None)
         if lle is None:
             return _fin("leader_not_connected")
+
+        # The dual-arm routine has its own direct leader writes, automatic
+        # torque enable and gripper policy, not just follower.send_action.
+        # Keep this historical path unavailable on the review candidate
+        # until its coupled fault/authority behavior is independently tested.
+        return _fin("review_dual_home_blocked")
 
         nest = getattr(leader, "home_nest_deg", None)
         if not nest:

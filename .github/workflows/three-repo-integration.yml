@@ -1,0 +1,70 @@
+name: Pinned three-repository VLA host integration
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: python
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: o0yangsun/Engineering_Robot_H723_
+          ref: d7484926df6c74e4757c4031ce8a5aec50d1ce85
+          path: vehicle
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: o0yangsun/UserController
+          ref: 0ff4d64f66dc04091df65ef1c0ce684f574edcee
+          path: leader
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy pyserial draccus
+      - name: Verify exact source revisions
+        run: |
+          git -C python rev-parse HEAD
+          git -C vehicle rev-parse HEAD
+          git -C leader rev-parse HEAD
+          cc --version
+      - name: Run pinned firmware host regressions
+        run: |
+          python vehicle/review/watchdog/test_wire_receiver.py
+          python vehicle/review/watchdog/test_rx_buffer.py
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all vehicle/review/watchdog/test_watchdog.c -o /tmp/h723-watchdog
+          /tmp/h723-watchdog
+          python leader/review/wire/test_leader_receiver.py
+          python leader/review/wire/test_rx_buffer.py
+          for dir in vehicle/review/watchdog leader/review/wire; do
+            cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -pthread "$dir/test_rx_ownership.c" -o /tmp/rx-ownership
+            /tmp/rx-ownership
+            python "$dir/test_tx_ownership.py"
+            cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all "$dir/test_command_candidate.c" -o /tmp/command-candidate
+            /tmp/command-candidate
+            cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all "$dir/test_rx_pipeline.c" -o /tmp/rx-pipeline
+            /tmp/rx-pipeline
+          done
+          python vehicle/review/watchdog/test_legacy_chassis_evidence.py
+      - name: Stress actual CDC SPSC queues
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -pthread -I vehicle/USB_DEVICE/App vehicle/review/watchdog/test_cdc_queue_concurrency.c -o /tmp/cdc-queue-vehicle
+          /tmp/cdc-queue-vehicle
+          cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all -pthread -I leader/USB_DEVICE/App leader/review/wire/test_cdc_queue_concurrency.c -o /tmp/cdc-queue-leader
+          /tmp/cdc-queue-leader
+      - name: Run cross-language integration
+        working-directory: python
+        run: python examples/selftest_three_repo_integration.py ../vehicle ../leader
+      - name: Characterize actual USB CDC receive path
+        working-directory: python
+        run: python examples/selftest_cdc_receive_characterization.py ../vehicle ../leader
+      - name: Verify leader production CDC stream parser
+        working-directory: python
+        run: python ../leader/review/wire/test_cdc_stream.py

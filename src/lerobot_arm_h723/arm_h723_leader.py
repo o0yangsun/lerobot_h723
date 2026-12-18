@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import math
+from numbers import Real
 import os
 import time
 from dataclasses import dataclass
@@ -53,7 +54,7 @@ from .frame import (
     encode_leader_target,
     gripper_torque_from_rad,
 )
-from .joints import DEFAULT_LEADER_NAMES, GRIPPER_NAME, pos_key
+from .joints import DEFAULT_LEADER_NAMES, JOINT_NAMES_6, GRIPPER_NAME, pos_key
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ class ArmH723LeaderConfig(TeleoperatorConfig):
     #       实现见车端 USER/Task/DMmotor/gripper_force.c。
     #   （2026-10-10 曾短暂切到 PSI/PVT，台架实测该环路发散，已废弃 —— 别再走回去。）
     #   ⚠️【必须】与 `ArmH723FollowerConfig.gripper_control` 取同一个值，否则静默错位：
-    #       发 1 会被当成 1% 力矩（几乎不动），发 50 会被判成 CLOSE。
+    #       发 1 会被当成 百分之一力矩（几乎不动），发 50 会被判成 CLOSE。
     gripper_control: str = "binary"
 
     # ── "torque" 模式的四个参数（角度一律用【弧度】，与 0x60 上报同单位）──
@@ -130,7 +131,7 @@ class ArmH723LeaderConfig(TeleoperatorConfig):
     # 满量程跨度：(|角度 − 中心| − 死区) 达到它时输出 ±1.0。★ 2026-10-16 定为 **75°**。
     #   ⇒ 满力出现在 |Δ| = 15° + 75° = **90°**，正好是主臂 J7 的新软限位边界
     #     （即"要夹到最紧，得把手柄推到软限位"）—— 与旧设计（5+35=40）同一条规则。
-    #   ★ 附带性质：每 15° 恰好 +20% 力矩（15/30/45/60/75/90 → 0/20/40/60/80/100%）。
+    #   ★ 附带性质：每 15° 恰好 增加百分之二十的力矩（15/30/45/60/75/90 → 0/20/40/60/80/100 百分比）。
     #   ★ 注意是"减掉死区"而不是"截断"——否则死区边界上力矩会从 0 突跳到 K·死区。
     #   ⚠️ 15°/75° 是【新编码器的度数】（旧 J7 是舵机，刻度不同）⇒ 物理手感只能实机调，
     #     数值统一在 `frame.py` 顶部注释里，别在这儿另写一套解释。
@@ -148,8 +149,8 @@ class ArmH723LeaderConfig(TeleoperatorConfig):
     # ── 读取 ──
     # 一帧数据超过这个年龄就认为链路断了（固件 ~16 ms 一帧，0.2 s 有 ~12 帧余量）
     max_stale_s: float = 0.2
-    # 读到过期数据时：True = 返回上一次的有效值（让采集继续），False = 抛异常
-    hold_last_on_stale: bool = True
+    # Deprecated compatibility field; get_action never returns stale motion actions.
+    hold_last_on_stale: bool = False
 
     # ── 驱动主臂（HIL 用）──
     # False ⇒ feedback_features 返回 {}，lerobot 会认为主臂"不可被驱动"，
@@ -242,6 +243,8 @@ class ArmH723Leader(Teleoperator):
         self.config = config
 
         names = list(config.joint_names) if config.joint_names else list(DEFAULT_LEADER_NAMES)
+        if names not in (JOINT_NAMES_6, DEFAULT_LEADER_NAMES):
+            raise ValueError("Invalid leader wire channel layout")
         self.joint_names = names
         # 夹爪通道下标（None = 本次没配夹爪通道，退回 6 路行为）
         self._gripper_idx: int | None = (
@@ -253,6 +256,17 @@ class ArmH723Leader(Teleoperator):
             raise ValueError(
                 f"gripper_control 只能是 'binary' 或 'torque'，收到 {config.gripper_control!r}"
             )
+
+        if not math.isfinite(config.max_stale_s) or config.max_stale_s <= 0:
+            raise ValueError("max_stale_s must be finite and positive")
+        if config.gripper_threshold_rad is not None and not math.isfinite(config.gripper_threshold_rad):
+            raise ValueError("gripper threshold must be finite")
+        if (not math.isfinite(config.gripper_center_rad)
+                or not math.isfinite(config.gripper_deadband_rad)
+                or not math.isfinite(config.gripper_full_scale_rad)
+                or not 0 <= config.gripper_deadband_rad < config.gripper_full_scale_rad
+                or config.gripper_torque_sign not in (-1,1)):
+            raise ValueError("invalid normalized gripper calibration")
 
         self.link: SerialLink | None = None
         # 最近一次【下发的目标值】（send_feedback 会写它；缺键时也要沿用它）
@@ -312,52 +326,75 @@ class ArmH723Leader(Teleoperator):
 
     # ------------------------------------------------------------------ 生命周期
     def connect(self, calibrate: bool = True) -> None:
-        if self.is_connected:
+        if self.link is not None:
             raise DeviceAlreadyConnectedError(f"{self} 已连接")
 
-        self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
-        self.configure()
-
-        # 等第一帧：能收到 0x60 才说明"板子在跑 + 协议对得上"
-        deadline = time.perf_counter() + self.config.connect_timeout_s
-        while time.perf_counter() < deadline:
-            if self.link.latest(ID_LEADER_UP) is not None:
-                break
-            time.sleep(0.05)
-
-        if self.link.latest(ID_LEADER_UP) is None:
-            logger.warning(
-                "%s 已打开 %s，但 %.1fs 内没收到 0x60 帧。请检查：① 主臂板 USB 是否插在本机 "
-                "② 串口号是否填对 ③ 板子是否在跑（AlgorithmTask 里是否调用了 usb_pc_service()）",
-                self,
-                self.config.port,
-                self.config.connect_timeout_s,
-            )
-        else:
-            logger.info(
-                "%s 已连接（%.1f Hz 上报，%d 路）",
-                self,
-                self.link.rx_hz(ID_LEADER_UP),
-                len(self.joint_names),
-            )
-
-        # ★ 2026-10-17：把"连接那一刻的姿态"记成**回巢巢位**。
-        #   语义 = "第一条 episode 开始时手臂所在的位置"（lerobot-record 启动时就连主臂，
-        #   到第 0 条开录只差 1~2 秒），这就是用户要求的"统一每条数据的起点"。
-        #   ⚠️ 不用"上电零点"：`use_mid_cal` 让上电姿态恒为 0，但上电可能发生在采集准备之前，
-        #      两者对不上；而且上电零点事后无法反推。
-        self.home_nest_deg: list[float] | None = None
-        try:
-            self.capture_nest()
-        except Exception as e:              # noqa: BLE001
-            logger.warning("%s 记录巢位失败（回巢将不可用）：%s", self, e)
-
-        # ★ 连接后按需把主臂送回零点。
-        #   默认关闭（`home_on_connect = False`）—— 它会自己发 0x62 打开扭矩，
-        #   绕过"给主臂上电是人为动作"那道闸门，必须是显式选择。详见配置项注释。
-        #   放在"已连上"之后：确保 0x60 在流，`home()` 读得到现场。
         if self.config.home_on_connect:
-            self.home()
+            raise ValueError("Review candidate: automatic home on connect is blocked; use read-only preview")
+
+        # Do not use a previous session's measurement as the first new sample.
+        self.last_frame_mono = 0.0
+        self.last_locked = -1
+        self._stale_since = None
+        self._torque_enabled = False
+        self._last_action = dict.fromkeys(self.action_features,0.0)
+        self._last_measured = dict.fromkeys(self.action_features,0.0)
+        self._last_gripper_rad = 0.0
+        self.home_nest_deg = None
+        self.nest_ok = False
+        try:
+            self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name,
+                                   rx_gap_timeout_s=self.config.max_stale_s)
+            self.configure()
+
+            # 等第一帧：能收到 0x60 才说明"板子在跑 + 协议对得上"
+            deadline = time.perf_counter() + self.config.connect_timeout_s
+            while time.perf_counter() < deadline:
+                if self.link.latest(ID_LEADER_UP) is not None:
+                    break
+                time.sleep(0.05)
+
+            if self.link.latest(ID_LEADER_UP) is None:
+                logger.warning(
+                    "%s 已打开 %s，但 %.1fs 内没收到 0x60 帧。请检查：① 主臂板 USB 是否插在本机 "
+                    "② 串口号是否填对 ③ 板子是否在跑（AlgorithmTask 里是否调用了 usb_pc_service()）",
+                    self,
+                    self.config.port,
+                    self.config.connect_timeout_s,
+                )
+            else:
+                logger.info(
+                    "%s 已连接（%.1f Hz 上报，%d 路）",
+                    self,
+                    self.link.rx_hz(ID_LEADER_UP),
+                    len(self.joint_names),
+                )
+
+            # ★ 2026-10-17：把"连接那一刻的姿态"记成**回巢巢位**。
+            #   语义 = "第一条 episode 开始时手臂所在的位置"（lerobot-record 启动时就连主臂，
+            #   到第 0 条开录只差 1~2 秒），这就是用户要求的"统一每条数据的起点"。
+            #   ⚠️ 不用"上电零点"：`use_mid_cal` 让上电姿态恒为 0，但上电可能发生在采集准备之前，
+            #      两者对不上；而且上电零点事后无法反推。
+            self.home_nest_deg: list[float] | None = None
+            try:
+                self.capture_nest()
+            except Exception as e:              # noqa: BLE001
+                logger.warning("%s 记录巢位失败（回巢将不可用）：%s", self, e)
+
+            # ★ 连接后按需把主臂送回零点。
+            #   默认关闭（`home_on_connect = False`）—— 它会自己发 0x62 打开扭矩，
+            #   绕过"给主臂上电是人为动作"那道闸门，必须是显式选择。详见配置项注释。
+            #   放在"已连上"之后：确保 0x60 在流，`home()` 读得到现场。
+            # Automatic home is rejected before opening the link on this review branch.
+            if not self.link.is_open:
+                raise OSError("Serial transport fault during connection")
+        except BaseException:
+            # Rollback only: never invoke motion/hold/enable cleanup.
+            try:
+                self._release_resources()
+            except Exception:
+                logger.exception("%s startup rollback incomplete; explicit cleanup required", self)
+            raise
 
     # ------------------------------------------------------------- 回巢巢位
     def _nest_plausible(self, pose: list[float] | None) -> tuple[bool, str]:
@@ -371,6 +408,8 @@ class ArmH723Leader(Teleoperator):
         if not pose or len(pose) < 6:
             return False, "姿态读不到"
         vals = [float(v) for v in pose[:6]]
+        if not all(math.isfinite(v) for v in vals):
+            return False, "nonfinite pose"
         if all(abs(v) < 1e-6 for v in vals):
             # ★ 全 0 **不能当故障判**：`sts3215_angle_get()` 的"首次成功读只同步基准、
             #   不累加"决定了主臂刚复位时 six 路必然都是 0.000 —— 这是正常态。
@@ -414,9 +453,10 @@ class ArmH723Leader(Teleoperator):
                         str(self.config.nest_deg_csv).replace(" ", "").split(",") if x != ""]
             except ValueError:
                 vals = []
-            if len(vals) < 6:
-                logger.error("%s nest_deg_csv 解析失败（收到 %r）⇒ 退回连接时捕获",
-                             self, self.config.nest_deg_csv)
+            if len(vals) != 6 or not all(math.isfinite(v) for v in vals):
+                self.home_nest_deg = None
+                self.nest_ok = False
+                raise ValueError("Explicit nest requires six finite angles; no fallback")
             else:
                 self.home_nest_deg = [round(v, 3) for v in vals[:6]]
                 ok, why = self._nest_plausible(self.home_nest_deg)
@@ -498,6 +538,12 @@ class ArmH723Leader(Teleoperator):
         # 固件那边所有参数都在板上（volatile，可在线调），PC 侧没有要写的东西。
         pass
 
+    def _release_resources(self) -> None:
+        if self.link is not None:
+            self.link.close()
+            self.link = None
+        self._torque_enabled = False
+
     def disconnect(self) -> None:
         if self._trace_fp is not None:
             try:
@@ -530,9 +576,7 @@ class ArmH723Leader(Teleoperator):
         elif self._torque_enabled:
             logger.info("%s disconnect：按配置保持锁定（release_torque_on_disconnect=False）", self)
 
-        self.link.close()
-        self.link = None
-        self._torque_enabled = False
+        self._release_resources()
         logger.info("%s 已断开", self)
 
     # ------------------------------------------------------------------ 读
@@ -560,80 +604,39 @@ class ArmH723Leader(Teleoperator):
             raise DeviceNotConnectedError(f"{self} 未连接")
         assert self.link is not None
 
-        got = self.link.latest(ID_LEADER_UP)
-        if got is None:
-            # ★ 从未收到过帧 ⇒ **必须报错，不能返回构造值**。
-            #   返回的会是 self._last_action 的初值（全 0），而 passthrough 下
-            #   0 会被当成"主臂停在 0°"，从臂会直接奔向零位 —— 重载工业臂上这是事故。
-            #   "沿用上次值"只在确实有过一次真实读数时才有意义。
-            raise DeviceNotConnectedError(
-                f"{self} 还没收到任何 0x60 帧 —— 拒绝返回占位值（否则会被当成"
-                "「主臂停在 0°」下发，让从臂奔向零位）。请检查：主臂板串口/USB 是否正常、"
-                "AlgorithmTask 里是否调用了 usb_pc_service()、串口号是否与从臂搞反。"
-            )
-
-        ts, data = got
-        age = time.perf_counter() - ts
-        if age > self.config.max_stale_s:
-            if not self.config.hold_last_on_stale:
-                raise DeviceNotConnectedError(
-                    f"{self} 数据过期 {age * 1e3:.0f} ms（阈值 {self.config.max_stale_s * 1e3:.0f} ms）"
-                )
-            # ★★ 关键补充：**收到过帧 ≠ 成功解码过**。
-            #   若这一帧在第一次读之前就已经过期（USB 刚枚举好就抖一下），
-            #   走下面的"沿用上次值"会返回 _last_measured 的初值 = 全 0，
-            #   而 passthrough 下全 0 会被当成「主臂停在 0°」⇒ 从臂奔向零位。
-            #   ⇒ 判据必须是「从未成功解码过」，而不是「从未收到过帧」。
-            #   注：last_frame_mono 只在成功解码时被赋值（见下面 decode 段）。
-            if self.last_frame_mono == 0.0:
-                raise DeviceNotConnectedError(
-                    f"{self} 收到过 0x60 帧但从未成功解码（第一次读时已过期 {age * 1e3:.0f} ms）"
-                    " —— 拒绝返回占位值（全 0 会被当成「主臂停在 0°」，让从臂奔向零位）。"
-                    "请检查主臂板是否稳定上报，或把 max_stale_s 调大。"
-                )
-            # 曾经成功解码过、只是暂时过期 ⇒ 沿用上一个**真实测量值**。
-            # 采集时宁可"停顿"也不要中断整条 episode，但把这件事记下来，事后能查。
-            #
-            # ★★ 这里必须用 **WARNING**，不能是 debug：
-            #   一旦走过这条分支，下发的目标就**冻结在上一帧**，
-            #   操作手看到的正是"**我拖了主臂，从臂不动**"。
-            #   所以这是那个现象的唯一现场证据。为了不刷屏，只在断流**开始**时打一条，
-            #   恢复时再打一条（带总时长）。
-            if self._stale_since is None:
-                self._stale_since = time.perf_counter()
-                logger.warning(
-                    "%s ★数据断流开始：已 %.0f ms 没收到新的 0x60（阈值 %.0f ms）"
-                    " ⇒ 下发的目标冻结在上一帧，从臂表现为【停住不动】。"
-                    "请对照同一时刻从臂侧有没有同样的告警：只有主臂报 ⇒ 查主臂板/USB；"
-                    "两侧都报 ⇒ 查 USB 控制器/供电。",
-                    self, age * 1e3, self.config.max_stale_s * 1e3,
-                )
-            return dict(self._last_measured)
-
-        # 数据恢复（之前断流过）
+        # RobotAction is a plain dictionary: upstream LeRobot cannot distinguish
+        # a cached measurement from a new command. Never export stale actions,
+        # including when an old configuration sets hold_last_on_stale=True.
+        # A detected outage is latched for this connection; reconnect is only
+        # a software reset, not authorization for physical recovery.
         if self._stale_since is not None:
-            logger.warning("%s ★数据断流结束：共断流 %.2f s，已恢复跟随",
-                           self, time.perf_counter() - self._stale_since)
-            self._stale_since = None
-
-        up = decode_leader_uplink(data)
+            raise DeviceNotConnectedError(f"{self} action stream latched after loss; restart under supervised recovery")
+        got = self.link.latest(ID_LEADER_UP)
+        now = time.perf_counter()
+        age = now - got[0] if got is not None else float("inf")
+        if (got is None or not math.isfinite(age) or age < 0
+                or not math.isfinite(self.config.max_stale_s)
+                or self.config.max_stale_s <= 0 or age > self.config.max_stale_s):
+            self._stale_since = now
+            logger.warning("%s leader feedback unavailable/stale: refusing cached motion action", self)
+            raise DeviceNotConnectedError(f"{self} no fresh 0x60; action stream latched")
+        ts, data = got
+        try:
+            up = decode_leader_uplink(data)
+        except ValueError as e:
+            self._stale_since = now
+            raise DeviceNotConnectedError(f"{self} invalid 0x60; action stream latched") from e
         self._trace_up(up)
         self.last_locked = up.locked
         self.last_frame_mono = ts
 
-        if len(up.joint_rad) < len(self.joint_names) and not self._warned_missing_channel:
-            logger.warning(
-                "%s 帧里只有 %d 路关节，但配置了 %d 路 —— 多出来的通道将保持为 0。"
-                "固件扩到 7 路后本警告会自动消失（解析是长度驱动的）。",
-                self,
-                len(up.joint_rad),
-                len(self.joint_names),
-            )
-            self._warned_missing_channel = True
+        if len(up.joint_rad) < len(self.joint_names):
+            self._stale_since = now
+            raise DeviceNotConnectedError("Missing configured leader channel; action stream latched")
 
         action: RobotAction = {}
         for i, name in enumerate(self.joint_names):
-            raw = float(up.joint_rad[i]) if i < len(up.joint_rad) else 0.0
+            raw = float(up.joint_rad[i])
             # ★ 夹爪通道：把弧度换算成 0/1 的两态，保持两侧键语义一致。
             #   ⚠️ 换算前先把**原始弧度**存下来 —— 0x61 下发时必须用弧度，
             #      0/1 写过去会让舵机奔向 0 或 1 rad（模拟环节 9 抓到过）。
@@ -662,18 +665,8 @@ class ArmH723Leader(Teleoperator):
           官方 SO-101 也在 leader 侧做归一化（角度 → 0~100），做法一致。
         """
         thr = self.config.gripper_threshold_rad
-        if thr is None:
-            if not self._warned_gripper_thr:
-                logger.warning(
-                    "%s 已启用夹爪通道，但 `gripper_threshold_rad` 未设置 ⇒ **直接透传弧度**。"
-                    "从臂侧的 `gripper_close_above`（默认 0.5）是按 0/1 设计的，"
-                    "拿它判弧度基本不会触发闭合。请实测后设置："
-                    "跑 examples/probe_both_arms.py，读主臂夹爪【全张开】【全闭合】两处的第 7 路数值，"
-                    "取中间值填进 --teleop.gripper_threshold_rad。",
-                    self,
-                )
-                self._warned_gripper_thr = True
-            return float(rad)
+        if thr is None or not math.isfinite(thr):
+            raise ValueError("Binary gripper action requires a finite calibrated threshold")
         # 读数 > 阈值 ⇒ 判为【闭合】（默认）。方向相反时开 gripper_invert。
         closed = rad > float(thr)
         if self.config.gripper_invert:
@@ -709,6 +702,7 @@ class ArmH723Leader(Teleoperator):
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} 未连接")
         assert self.link is not None
+        self._reverse_pose(require_locked=False)
         self.link.send(build_frame(ID_LEADER_ENABLE, encode_leader_enable(True)))
         self._torque_enabled = True
         logger.info("%s 已发送使能（锁定）", self)
@@ -773,14 +767,9 @@ class ArmH723Leader(Teleoperator):
           人手一碰就漂 —— 下一条的第一帧会把从臂带到一个谁都没预期的位置。
           结束时立刻把两边都冻住，状态才一致。
         """
-        if not self.is_connected or self.link is None:
-            return
-        try:
-            self.hold()
-            time.sleep(0.03)      # 让 0x63 先被固件消费掉
-            self.enable_torque()
-        except Exception as e:  # noqa: BLE001
-            logger.debug("%s lock_here 失败（忽略）：%s", self, e)
+        # No wire acknowledgement proves HOLD was consumed or all goals
+        # were updated. A fixed delay is not an authority/ordering barrier.
+        raise RuntimeError("Review candidate: automatic HOLD-to-enable sequence blocked pending firmware acknowledgement review")
 
     # ------------------------------------------------------------------ 回零
     def _read_pose_deg(self, timeout: float = 2.0) -> tuple[list[float] | None, int | None]:
@@ -794,9 +783,16 @@ class ArmH723Leader(Teleoperator):
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
             got = self.link.latest(ID_LEADER_UP)
-            if got is not None and (time.perf_counter() - got[0]) < 0.3:
-                up = decode_leader_uplink(got[1])
-                return [math.degrees(v) for v in up.joint_rad], up.locked
+            if got is not None:
+                age = time.perf_counter() - got[0]
+                if math.isfinite(age) and 0 <= age <= self.config.max_stale_s:
+                    try:
+                        up = decode_leader_uplink(got[1])
+                    except ValueError:
+                        return None, None
+                    if up.locked not in (0, LEADER_LOCKED):
+                        return None, None
+                    return [math.degrees(v) for v in up.joint_rad], up.locked
             time.sleep(0.02)
         return None, None
 
@@ -808,22 +804,7 @@ class ArmH723Leader(Teleoperator):
         所以提高这里的频率不会让它更快（改了也没用），只会白占带宽。
         `hard_deadline` = 绝对时间戳（`time.perf_counter()` 系），到点立即停。
         """
-        assert self.link is not None
-        payload = encode_leader_target([math.radians(v) for v in targets_deg], self.config.target_flag)
-        frame = build_frame(ID_LEADER_TARGET, payload)
-        period = 1.0 / rate
-        n = 0
-        t0 = time.perf_counter()
-        while True:
-            now = time.perf_counter()
-            if now - t0 >= secs:
-                break
-            if hard_deadline is not None and now >= hard_deadline:
-                break
-            self.link.send(frame)
-            n += 1
-            time.sleep(period)
-        return n
+        raise RuntimeError("Review candidate: legacy direct home target loop blocked")
 
     def home(self, verbose: bool = True, dry_run: bool = False) -> dict:
         """把主臂驱动回 `home_target_deg`（默认六路全 0）。
@@ -886,12 +867,25 @@ class ArmH723Leader(Teleoperator):
             res["elapsed_s"] = round(time.perf_counter() - t_start, 2)
             return res
 
+        if not dry_run:
+            return _finish("review_leader_home_blocked", False)
+        if self.config.home_move_gripper:
+            return _finish("review_sensor_only_gripper", False)
+        if (len(self.config.home_target_deg) not in (6,7)
+                or not all(math.isfinite(v) for v in self.config.home_target_deg)
+                or not all(math.isfinite(v) and v >= 0 for v in (self.config.home_tol_deg,self.config.home_hold_s,self.config.home_bias_max_deg))
+                or not math.isfinite(self.config.home_max_s) or self.config.home_max_s <= 0
+                or type(self.config.home_rounds) is not int or self.config.home_rounds < 1):
+            return _finish("invalid_home_config", False)
+
         # ---- ① 读现场 ----
         cur0, locked0 = self._read_pose_deg(timeout=3.0)
         if cur0 is None:
             logger.warning("%s 回零失败：3 秒内没有 0x60 上报帧", self)
             return _finish("no_uplink", False)
         nj = len(cur0)
+        if nj != 7:
+            return _finish("current_seven_channel_required", False)
         res["start_deg"] = [round(v, 2) for v in cur0]
 
         want = [float(x) for x in self.config.home_target_deg]
@@ -1097,59 +1091,74 @@ class ArmH723Leader(Teleoperator):
               and res["worst_deg"] <= float(self.config.home_tol_deg) + 1e-6)
         return _finish("ok" if ok else "not_converged", ok)
 
+    def _reverse_pose(self, *, require_locked: bool = True):
+        """Require a fresh current-format measurement, not cached actions."""
+        if not self.is_connected or self.link is None:
+            raise DeviceNotConnectedError(f"{self} not connected")
+        if self._stale_since is not None:
+            raise DeviceNotConnectedError("Leader motion latched; supervised restart required")
+        got = self.link.latest(ID_LEADER_UP)
+        now = time.perf_counter()
+        age = now - got[0] if got is not None else float("inf")
+        if (not math.isfinite(age) or age < 0
+                or not math.isfinite(self.config.max_stale_s)
+                or self.config.max_stale_s <= 0 or age > self.config.max_stale_s):
+            self._stale_since = now
+            raise DeviceNotConnectedError("Missing/stale leader feedback; motion latched")
+        try:
+            up = decode_leader_uplink(got[1])
+        except ValueError as e:
+            self._stale_since = now
+            raise DeviceNotConnectedError("Invalid leader feedback; motion latched") from e
+        if len(up.joint_rad) != 7 or up.locked not in (0, LEADER_LOCKED):
+            self._stale_since = now
+            raise DeviceNotConnectedError("Current seven-channel leader feedback required; motion latched")
+        if require_locked and up.locked != LEADER_LOCKED:
+            raise DeviceNotConnectedError("Leader not confirmed locked by current feedback")
+        return up
+
     def send_feedback(self, feedback: dict[str, Any]) -> None:
-        """0x61：把目标角写给主臂。
+        """Send a complete six-axis target with the current raw sensor tail.
 
-        语义是"设置目标"，不是"执行一次动作"：
-          · 发一次 → 板子记住并持续伺服（但超过 200 ms 不再续写，且速度由板子决定）
-          · 连续发 → 每帧更新目标，形成平滑轨迹（lerobot 的插值就是这么用的）
-          · 想停 → 调 `hold()`
-
-        缺键的处理：feedback 里没有的关节**沿用上次目标**，不会被清零。
-        （今天主臂只有 6 路，从臂有 7 路，所以 `gripper` 的键在这里天然缺失。）
+        Review gate: this method does not implicitly enable torque, even
+        when auto_enable is set. Explicit authority and observed locking
+        are separate prerequisites; reconnect is not physical authorization.
+        No partial or cached targets are used.
         """
-        if not self.is_connected:
-            raise DeviceNotConnectedError(f"{self} 未连接")
-        assert self.link is not None
-
-        if self.config.auto_enable and not self._torque_enabled:
-            self.enable_torque()
-
-        targets = []
-        for name in self.joint_names:
-            key = pos_key(name)
-            if name == GRIPPER_NAME:
-                # ★ 夹爪通道填【主臂当前实测角】，而不是 action 空间里的 0/1。
-                #
-                #   为什么不能用 `_last_action[key]`：那里存的是 **0/1 两态**，
-                #   而 0x61 的第 7 路被固件当成**目标角（弧度）**。
-                #   直接写过去 ⇒ 会把主臂夹爪舵机驱动到 0 或 1 rad（最大 57.3°）。
-                #   —— 这正是 `sim_end_to_end.py` 环节 9 抓出来的：
-                #      模拟里第 7 路出现了 `10000`(=1.0 rad)，而当时主臂夹爪实际在 0.80 rad。
-                #
-                #   填"当前实测角"等价于「目标 = 当前位置」⇒ 舵机不产生净运动，
-                #   与固件 0x63 HOLD 对单路的做法（`goal = 当前角`）是同一个思路。
-                #   影响范围：只有 HIL / DAgger 这类"反向驱动主臂"的用法会走到这里；
-                #   `lerobot-teleoperate` 对 SO 系臂本来就不调用 send_feedback。
-                targets.append(self._last_gripper_rad)
-                continue
-            targets.append(float(feedback[key]) if key in feedback else self._last_action.get(key, 0.0))
-
-        if self.last_locked == 0 and not self._torque_enabled and not self._warned_not_locked:
-            # 固件在未锁定时会直接拒绝 0x61（usb_pc_write_stale_cnt 增长），
-            # 表现为"命令发出去但臂不动"。这里提前提醒一次，省掉一轮排查。
-            logger.warning(
-                "%s 当前是【自由态】，固件会拒绝 0x61 驱动命令。"
-                "要驱动它请：按板上按键锁定 / 调 enable_torque() / 设 --teleop.auto_enable=true",
-                self,
-            )
-            self._warned_not_locked = True
-
-        self.link.send(build_frame(ID_LEADER_TARGET, encode_leader_target(targets, self.config.target_flag)))
-        for name, val in zip(self.joint_names, targets, strict=True):
+        self._reverse_pose()
+        required = {pos_key(n) for n in JOINT_NAMES_6}
+        allowed = required | ({pos_key(GRIPPER_NAME)} if self._gripper_idx is not None else set())
+        if not required <= set(feedback) <= allowed:
+            raise ValueError("Reverse feedback requires all six joint targets and no unknown keys")
+        values = {}
+        for k,v in feedback.items():
+            if isinstance(v,bool) or not isinstance(v,Real):
+                raise ValueError(f"{k}: expected real scalar")
+            try:
+                v = float(v)
+            except (ValueError,OverflowError) as e:
+                raise ValueError(f"{k}: invalid scalar") from e
+            if not math.isfinite(v):
+                raise ValueError(f"{k}: non-finite value")
+            values[k] = v
+        if pos_key(GRIPPER_NAME) in values:
+            grip = values[pos_key(GRIPPER_NAME)]
+            low = -1.0 if self.config.gripper_control == "torque" else 0.0
+            if not low <= grip <= 1.0:
+                raise ValueError("Invalid normalized gripper feedback")
+        targets = [values[pos_key(n)] for n in JOINT_NAMES_6]
+        for n,v,(lo,hi) in zip(JOINT_NAMES_6,targets,LEADER_LIMIT_DEG,strict=True):
+            if not math.radians(lo) <= v <= math.radians(hi):
+                raise ValueError(f"{n}: target outside configured firmware reference bounds")
+        if type(self.config.target_flag) is not int or self.config.target_flag != 1:
+            raise ValueError("Reverse motion requires explicit target_flag=1")
+        # Re-read immediately before transmission. J7 is sensor-only; the
+        # current firmware still requires its raw radian field in the frame.
+        up = self._reverse_pose()
+        payload = encode_leader_target(targets + [float(up.joint_rad[6])], 1)
+        self.link.send(build_frame(ID_LEADER_TARGET,payload))
+        for name,val in zip(JOINT_NAMES_6,targets,strict=True):
             self._last_action[pos_key(name)] = val
-        # 我们希望它"记住目标"，所以同步刷新 last_locked 之外的时间戳不必要；
-        # 但 _last_action 已被更新，所以即使链路抖动，get_action 也会返回目标值而不是旧测量值。
 
     # ------------------------------------------------------------------ 诊断
     def stats(self) -> dict:
