@@ -17,8 +17,8 @@ from lerobot_arm_h723.arm_h723_leader import ArmH723Leader, ArmH723LeaderConfig
 from lerobot_arm_h723.arm_h723_follower import ArmH723Follower, ArmH723FollowerConfig
 from lerobot.utils.errors import DeviceNotConnectedError
 
-CAR_SHA="02c115f5d87a0d773b5f610f8bda401dbaf3918c"
-LEADER_SHA="05ff06e623f7523fb7cdd74c5f8929e9168c3fb8"
+CAR_SHA="fe41b94880f46083fd47309a497d3501d8011c58"
+LEADER_SHA="18a3e885fb014a6a73af05ae6b5c59cbbc2aef5d"
 car,leader=map(Path,sys.argv[1:3])
 for path,sha in ((car,CAR_SHA),(leader,LEADER_SHA)):
     actual=subprocess.check_output(["git","-C",str(path),"rev-parse","HEAD"],text=True).strip()
@@ -137,6 +137,26 @@ int candidate_read(const uint8_t *p,size_t n,int32_t *angles,int *tail) {
 """
 car_src+=candidate_src
 leader_src+=candidate_src
+pipeline_src=r"""
+#include "rx_pipeline_review.h"
+static pipe_review pipeline;
+static pipe_work work;
+void pipeline_start(int vehicle) {pipe_init(&pipeline,vehicle!=0,20);pipe_rearm(&pipeline,1);}
+int pipeline_ingest(uint32_t epoch,uint32_t tick,uint32_t now,const uint8_t *bytes,size_t n) {
+ if(!n)return 1;
+ if(!pipe_push(&pipeline,epoch,tick,bytes,n)||!pipe_take(&pipeline,now,&work))return 0;
+ pipe_parse(&work);return pipe_commit(&pipeline,now,&work);
+}
+void pipeline_poll(uint32_t now){pipe_poll(&pipeline,now);}
+int pipeline_rearm(uint32_t epoch){return pipe_rearm(&pipeline,epoch);}
+size_t pipeline_target(uint8_t *out){
+ if(!pipeline.has_target)return 0;
+ memcpy(out,pipeline.target.bytes,pipeline.target.len);return pipeline.target.len;
+}
+unsigned pipeline_requests(void){return (unsigned)pipeline.count;}
+"""
+car_src+=pipeline_src
+leader_src+=pipeline_src
 U8=C.c_uint8
 def buf(b): return (U8*len(b)).from_buffer_copy(b)
 def floats(v): return (C.c_float*len(v))(*v)
@@ -312,4 +332,25 @@ with tempfile.TemporaryDirectory() as d:
     assert dispatch(204,2,0,204,replacement)
     assert a.car_count()==2 and held()==replacement and g.held==replacement
     print("Isolated authority -> C watchdog adapter: held bytes and fresh authorized replacement PASS")
+    # Actual Python frame -> detached C pipeline -> model-local retained bytes.
+    for lib,role,packet in ((a,1,frame),(b,0,reverse)):
+        lib.pipeline_ingest.argtypes=[C.c_uint32,C.c_uint32,C.c_uint32,C.POINTER(U8),C.c_size_t]
+        lib.pipeline_target.argtypes=[C.POINTER(U8)]
+        lib.pipeline_target.restype=C.c_size_t
+        def receive(ep,t,now,raw):
+            return lib.pipeline_ingest(ep,t,now,buf(raw),len(raw))
+        def current():
+            raw=(U8*35)();n=lib.pipeline_target(raw)
+            return bytes(raw[:n])
+        for split in range(len(packet)+1):
+            lib.pipeline_start(role)
+            assert receive(1,1,1,packet[:split])
+            assert receive(1,2,2,packet[split:]) and current()==packet
+            lib.pipeline_poll(22)
+            assert current()==packet and not receive(1,22,22,packet)
+            assert lib.pipeline_rearm(2)
+            assert not receive(1,23,23,packet) and current()==packet
+            newpacket=replacement if role else reverse
+            assert receive(2,23,23,newpacket) and current()==newpacket
+    print("Python wire -> transactional C pipeline: 70 split boundaries and retained/rearm bytes PASS")
 print("Pinned three-repository integration: PASS")
