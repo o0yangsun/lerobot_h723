@@ -145,43 +145,52 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 5. 未修改电机参数、限位、控制策略，未烧录固件，未合并 PR。
 
 
-## 10. 2026-12-18 最新 review HEAD 同步与复验
+## 10. 2026-12-18 兼容式软件重连边界与最新复验
 
-本节覆盖前文固定版本表中的旧 review SHA。三个仓库当前审查分支 HEAD 已同步为：
+本轮采用不改变应用 wire frame 的兼容方案：Python 每次打开串口都显式执行 CDC DTR low → high；固件在 CDC_SET_CONTROL_LINE_STATE 中识别 DTR 状态变化，将其作为接收会话边界。没有增加 session ID/sequence，没有改电机参数、零点、限位或控制策略。
 
-| 仓库 | 审查分支 | 已验证代码/测试基线 | 相对原始基线（代码/测试） |
+### 已验证代码基线
+
+| 仓库 | 审查分支 | 当前代码/测试基线 | 相对原始基线 |
 | --- | --- | --- | --- |
-| lerobot_h723 | review/latest-protocol | 301573dcf036dd549becb4d1d949ffddf41d301b（其后仅 docs-only 更新） | main ahead 177 |
-| Engineering_Robot_H723_ | review/pc-command-watchdog | 12cff358a2ef9f5a2885f895806a86bfcdabfffb | vla ahead 49 |
-| UserController | review/wire-regression | f174eee26208a2ef2e09fa1edd89552a4b874ffa | vla ahead 41 |
+| lerobot_h723 | review/latest-protocol | [f316b7e](https://github.com/o0yangsun/lerobot_h723/commit/f316b7e543e0f8aff4bc7efbdd5d50ef799864a1) | main ahead 183 |
+| Engineering_Robot_H723_ | review/pc-command-watchdog | [d748492](https://github.com/o0yangsun/Engineering_Robot_H723_/commit/d7484926df6c74e4757c4031ce8a5aec50d1ce85) | vla ahead 51 |
+| UserController | review/wire-regression | [4347168](https://github.com/o0yangsun/UserController/commit/434716898404190fbe024cd30ecd70899ab8d2ee) | vla ahead 43 |
 
-从旧固定版本到两个固件当前 HEAD 的新增提交只增加了真实 CDC SPSC 队列的 pthread 并发压力测试及其 CI 配置；随后修正编译命令中的 USB_DEVICE/App include path。比较结果未显示生产固件源码改动。两个新测试分别以单生产者/单消费者并发传递 100,000 个 packet snapshots，验证顺序、tick、epoch 与数据内容。
+### DTR 会话边界实现
 
-### 最新固件 Host 与交叉编译
+- Python SerialLink 打开串口后先清 RX/TX，再显式 DTR=False、DTR=True，之后再次清 RX/TX，最后才启动 reader thread。
+- 如果缓冲区清理或 DTR 控制线设置失败，关闭刚打开的串口并拒绝新会话（fail closed）。
+- 正常关闭时尽力 deassert DTR；即使关闭阶段 deassert 失败，下次打开仍会强制 low/high，并在设置失败时拒绝连接。
+- 两块固件的 CDC_Control_HS 读取 STM32 USB CDC middleware 传入的完整 8-byte SetupReq 中 wValue（byte offset 2..3），只对 DTR bit 变化置 link-reset latch；RTS-only 变化不触发。
+- 消费任务在 task context 处理 latch：清空待处理 CDC packet queue、清除 partial frame、推进本地 transport epoch；不清除最后一次已接受的目标/命令，不改变下游控制行为。
+- 这不是应用 wire frame 变更，也没有加入 session ID/sequence。
+
+### 最新 Host / 交叉编译 / 联合验证
 
 | 仓库 | Host / wire | Debug / Release cross-build |
 | --- | --- | --- |
-| Engineering_Robot_H723_ | [50285625951](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50285625951) success | [50285625240](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50285625240) success |
-| UserController | [50285630585](https://github.com/o0yangsun/UserController/actions/runs/50285630585) success | [50285630448](https://github.com/o0yangsun/UserController/actions/runs/50285630448) success |
+| Engineering_Robot_H723_ | [50290525966](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50290525966) success | [50290532836](https://github.com/o0yangsun/Engineering_Robot_H723_/actions/runs/50290532836) success |
+| UserController | [50290532452](https://github.com/o0yangsun/UserController/actions/runs/50290532452) success | [50290540012](https://github.com/o0yangsun/UserController/actions/runs/50290540012) success |
+| lerobot_h723 push integration | [50290701768](https://github.com/o0yangsun/lerobot_h723/actions/runs/50290701768) success | — |
+| lerobot_h723 PR integration | [50290709036](https://github.com/o0yangsun/lerobot_h723/actions/runs/50290709036) success | — |
 
-首次新增压力测试失败原因是 CI 编译命令漏掉固件头文件搜索路径；仅修正 workflow 编译参数后，Host 和交叉编译均重新通过。没有修改队列实现本身。
+关键日志与测试结果：
 
-### 最新三仓库集成结果
+- 两端 test_cdc_dtr_session.c：DTR 初次状态、close/open 转换均能 flush 队列并推进 epoch；重复 DTR 和 RTS-only 变化不产生额外 epoch。
+- 三仓库 integration 直接抽取并执行两端真实 CDC_Control_HS 回调，使用 STM32 middleware 的完整 SetupReq 布局验证 DTR wValue 解析及队列 flush。
+- Python selftest_serial_transport.py：57 项通过，覆盖 RX/TX flush、DTR low/high、DTR 设置失败 fail-closed、写入并发、reader fault、重连后不继承旧缓存；Linux PTY 子测试只验证通用串口 I/O，明确不模拟 USB CDC DTR。
+- Python lifecycle：25 项通过；重连使旧 observation/action 失效，必须先取得新观测才可发送目标。
+- 三仓库 integration 继续通过 C/Python 双向协议、真实 CDC 接收回调、split/coalesced frame、overflow/reset/epoch 和 watchdog adapter 回归。
 
-- Push integration：[Run 99 / 50286286181](https://github.com/o0yangsun/lerobot_h723/actions/runs/50286286181) success。
-- Pull request integration：[Run 100 / 50286293227](https://github.com/o0yangsun/lerobot_h723/actions/runs/50286293227) success。
-- 两个 firmware review 分支的 100,000 packet 并发压力测试均通过。
-- 新增 actual vehicle CDC callback/queue → offline watchdog adapter 测试：坏 checksum 不刷新有效期、timeout 保留最后有效 payload、overflow 推进 epoch、旧 epoch 被拒绝、显式 rearm 后才接受新会话目标、标记为 cache replay 的输入不刷新 watchdog。
-- Python/C 双向协议、candidate parser、transactional pipeline、车辆 0x21 和主臂 0x61 CDC stream characterization 均通过。
+最新 Hardware-free checks [50290709012](https://github.com/o0yangsun/lerobot_h723/actions/runs/50290709012) 的 selftests 与 package job 已通过；upstream-smoke 是 continue-on-error advisory job，不作为主线阻塞门禁。
 
-Hardware-free checks 的 selftests 与 package job 已通过；upstream-smoke 是 continue-on-error advisory job，不作为主线阻塞门禁。
+### 仍然存在的边界
 
-### 当前边界与未解决事项
+1. **没有 wire-level session ID/sequence。** DTR 边界能清除设备端已排队 packet 和 partial frame，但不能辨别主机在 DTR 重新打开后主动重新发送的旧 payload 与真正新目标。不能宣称具备严格的端到端会话身份。
+2. 车辆 watchdog 仍是 host-only 离线模型，没有接入 TransmissionTask 或电机控制任务；测试中的 200 ms 只是 fixture，不是已批准的部署阈值。
+3. 尚未在真机上验证 pyserial/Windows/Linux USB CDC DTR 请求、USB IRQ 与 FreeRTOS 抢占、真实传输速率和拔插恢复行为。
+4. 原始 vla / main 未修改；没有烧录、没有电机运动测试、没有合并 PR。PR #2 仍为 open Draft。
+5. 本轮没有改动电机参数、软限位、机械零点、保持目标语义或下游电机控制策略。
 
-1. watchdog adapter 仍是 host-only 模型，没有接入 TransmissionTask 或电机控制任务；测试中的 200 ms 是 fixture，不是已批准的部署阈值。
-2. 现有 wire frame 没有 session ID/sequence。设备端 epoch 能隔离旧队列事件，但不能辨别主机重连后用新 USB 到达时间重新发送的旧 payload 与真正新目标。
-3. SerialLink 重连时清空输入/输出缓存，失败则拒绝建立新会话；Python lifecycle tests 检查断开后不重放旧 action，必须先取得新观测。但这不能替代 wire-level 身份。
-4. 原始 vla 分支没有更新；review 分支的 build/test 通过不代表原始固件已部署或真机通过。
-5. PR #2 仍为 open Draft；没有合并、烧录或执行电机动作。电机参数、限位和控制策略均未修改。
-
-下一阶段在协议兼容性和超时/重新授权策略获得明确决定前，继续限于静态审查和 host-only 验证。
+下一阶段继续限于 review 分支与 host-only 验证；在协议身份限制、watchdog 阈值及真机恢复行为得到进一步验证前，不接入生产 watchdog、不烧录、不合并。
