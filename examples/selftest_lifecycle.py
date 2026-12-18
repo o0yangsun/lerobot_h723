@@ -81,8 +81,15 @@ d.disconnect()
 
 d=follower();d.connect();d.get_observation()
 d.send_action({f"joint_{i}.pos":.1 for i in range(1,7)})
-d.disconnect();d.connect()
-check(not d._has_obs and not d._has_cmd and d.last_frame_mono==0,"new follower session resets flags")
+old=d.link
+d.disconnect()
+check(len(old.written)==1,"default disconnect does not send a cached hold target")
+d.connect()
+new=d.link
+check(not d._has_obs and not d._has_cmd and d.last_frame_mono==0 and not new.written,
+      "new follower session resets flags and does not replay previous target")
+check(raises(lambda:d.send_action({f"joint_{i}.pos":.2 for i in range(1,7)})) and not new.written,
+      "previous action refused until a fresh observation in the new session")
 d.disconnect()
 # Old preview work may finish after disconnect; it must not publish an
 # old image or erase a replacement hook. Fake cv2 encodes fixture bytes.
