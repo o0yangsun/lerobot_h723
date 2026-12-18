@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: o0yangsun/Engineering_Robot_H723_
-          ref: bcef745a2956736d337d112ae4fbc7b1b0d5420c
+          ref: 5752bfb3c5aef1bb400ff7eab5bd0163f36ed786
           path: vehicle
           persist-credentials: false
       - uses: actions/checkout@v4
