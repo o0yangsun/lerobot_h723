@@ -244,8 +244,13 @@ with tempfile.TemporaryDirectory() as d:
         assert held()==frame
         bad=bytearray(frame);bad[-1]^=1
         car_feed(205,2,bad);assert a.car_count()==1 and held()==frame
-        car_feed(206,2,frame);assert a.car_count()==2 and held()==frame
-        a.car_disconnect();assert held()==frame
+        # A different fresh frame must actually replace the entire cache.
+        replacement=F.build_frame(F.ID_FOLLOWER_TARGET,F.encode_follower_target([.2,-.3,.4,-.5,.6,-.7],-expected,1,1))
+        car_feed(206,2,replacement);assert a.car_count()==2 and held()==replacement
+        pos,tail=read_car()
+        all_near(pos,[.2,-.3,.4,-.5,.6,-.7],.000051)
+        assert tail==[-expected,1,1]
+        a.car_disconnect();assert held()==replacement
         r.disconnect();assert len(fl.written)==1
     print("C report -> Python device classes -> C receivers: 5 mode cases, reverse + loss/epoch/held PASS")
 print("Pinned three-repository integration: PASS")
