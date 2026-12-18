@@ -188,3 +188,17 @@ Host 与交叉编译：
 ### DTR 与主臂 stale-target / HOLD 的边界补充
 
 主臂生产路径的端到端 Host harness 现额外断言：DTR close/open 后 usb_pc_target_flag 保持 1、最后目标时间戳与目标角保持不变、usb_pc_hold_req 仍为 0。也就是说 DTR 不会自动合成 0x63 HOLD；后续是否停止发送由既有 200 ms stale-target gate 决定。显式 0x63 才会捕获当前位置并清除目标有效标志。该回归在 leader commit 0ff4d64 的 Host CI [50295953557](https://github.com/o0yangsun/UserController/actions/runs/50295953557) 通过。
+
+## 13. 2026-12-18 下游执行路径 Host 验证：车辆目标保持与主臂超时/HOLD
+
+测试脚本基线：Python review/latest-protocol a01513684b7f8444df1fab5fa253127d8d4f32d7（main ahead 205）；车辆固件 review/pc-command-watchdog d7484926df6c74e4757c4031ce8a5aec50d1ce85（vla ahead 51）；主臂固件 review/wire-regression 0ff4d64f66dc04091df65ef1c0ce684f574edcee（vla ahead 47）。
+
+车辆 Host harness 提取生产 UnpackPCData/uppack_pc_cmd_arm_data、transmission_topic_pub_push、DMmotor_topic_sub_pull 和 DMmotorTask 的 PC_based_Controller 分支。有效 0x21 命令的六路角度经 rad×57.3 转换后到达六个 DMcontrol_motor 调用，夹爪力矩/process state 同步传递。调用生产 pc_rx_stream_reset 后，Topic 再次发布/订阅仍保留最后有效目标；坏校验帧不覆盖旧命令；新有效帧更新目标。Topic API 与电机函数在 Host 中使用 stub，因此不代表 FreeRTOS Topic 竞争或 CAN 电机物理执行。
+
+主臂 Host harness 提取生产 0x61 parser、usb_pc_service、usb_pc_arm_write_apply、usb_pc_arm_hold_now 与 stall_round_end，并确认 AlgorithmTask 先 service 后 apply。帧龄恰好 200ms 时仍可通过严格大于超时判断；到 201ms 后停止新目标写入，但 target_flag 和最后目标保留，不自动触发 HOLD，也不写当前位置。解析 0x63 后由 service 消费，生产 HOLD 函数对可读关节逐路写入当前位置并清除目标有效标志/时间戳；额外验证某路读数失败时跳过该路、不盲写。HAL tick 和 STS3215 I/O 在 Host 中为 stub，不代表真实舵机已经停止运动。
+
+验证：
+- 三仓库 integration Push [50304813218](https://github.com/o0yangsun/lerobot_h723/actions/runs/50304813218) success；PR [50304820389](https://github.com/o0yangsun/lerobot_h723/actions/runs/50304820389) success。
+- Hardware-free Push [50304813235](https://github.com/o0yangsun/lerobot_h723/actions/runs/50304813235) / PR [50304820557](https://github.com/o0yangsun/lerobot_h723/actions/runs/50304820557)：selftests/package 已通过；upstream-smoke 为 advisory，记录时仍运行。
+
+结论：车辆端最后有效目标从生产解包经 Topic wrapper 到 DMmotor PC 分支的保持语义已补齐 Host 覆盖；主臂端 200ms 停止新写入与显式 0x63 原位 HOLD 已在生产函数路径中区分验证。没有修改固件生产代码、motor parameters、zero points、soft limits 或控制策略；没有烧录、真机 USB/RTOS、CAN/STS 总线、机械运动或急停测试。PR #2 仍为 Draft。
