@@ -92,3 +92,25 @@ USB 初始化将 PCD speed 配置为 `PCD_SPEED_FULL`；CDC FS OUT packet size �
 - 车辆：两帧在任务消费前连续到达，确认第一帧被覆盖。
 
 这些是对当前已存在缺陷的特征复现，不是功能通过，也没有更改生产固件。脚本通过后只代表缺陷被稳定复现；后续接入真正的队列/流解析器时，必须将断言改为验证修复后的行为。
+
+
+## 9. 本轮三仓库主线门禁结果
+
+最新代码审查提交：`0d17fa190dde639adb05b5d3bc697d8bf7461ea4`。
+
+| 事件 | 工作流 | Run | 结果 |
+| --- | --- | --- | --- |
+| push | Pinned three-repository VLA host integration | 50277354811 | success |
+| pull_request | Pinned three-repository VLA host integration | 50277361679 | success |
+| push | Hardware-free checks | 50277354798 | selftests / package / upstream-smoke 全部 success |
+| pull_request | Hardware-free checks | 50277361646 | selftests / package / upstream-smoke 全部 success |
+
+最新三仓库 integration 的实际 CDC 特征测试输出：
+- vehicle 与 leader 的实际 `CDC_Receive_HS` 都复现“任务消费前第二包覆盖第一包”；
+- vehicle 实际 `UnpackPCData` 可解析完整单回调 0x21 帧；
+- vehicle 实际解析器无法跨两个回调保存半帧；
+- 两个完整回调在任务消费前连续到达时，只解析到最后一帧。
+
+首次 CI 失败是测试脚本的函数提取器命中了 C 函数前置声明，导致 host harness 错误地包含了任务入口；已改为只匹配函数定义，并在上述 push 与 PR 两组 CI 中重新通过。该失败是测试夹具问题，不是固件源码编译失败。
+
+本轮在 lerobot_h723 审查分支只修改了 CI 范围、测试和审查文档；没有改动两个固件仓库的任何文件。
