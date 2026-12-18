@@ -20,18 +20,18 @@ The mobile base is not currently exposed as a LeRobot action by this package.
 
 ## System architecture
 
-\`\`\`text
+```text
 Leader H723 ── USB CDC (0x60–0x64) ──┐
                                     ├── Python middleware / LeRobot
 Vehicle H723 ─ USB CDC (0x20/0x21) ─┘
-\`\`\`
+```
 
 | Link | Current PC protocol | Purpose |
 |---|---|---|
-| Leader → PC | \`0x60\` | Feedback |
-| PC → Leader | \`0x61\` | Target; \`0x62\` enable request; \`0x63\` explicit HOLD; \`0x64\` buzzer |
-| Vehicle → PC | \`0x20\` | Joint and gripper feedback |
-| PC → Vehicle | \`0x21\` | Six-axis target and signed normalized gripper effort |
+| Leader → PC | `0x60` | Feedback |
+| PC → Leader | `0x61` | Target; `0x62` enable request; `0x63` explicit HOLD; `0x64` buzzer |
+| Vehicle → PC | `0x20` | Joint and gripper feedback |
+| PC → Vehicle | `0x21` | Six-axis target and signed normalized gripper effort |
 
 The Python package is deliberately separate from both firmware projects. Firmware details, exact reviewed revisions and build instructions are linked below.
 
@@ -39,13 +39,13 @@ The Python package is deliberately separate from both firmware projects. Firmwar
 
 | Repository | Responsibility | Review branch |
 |---|---|---|
-| [lerobot_h723](https://github.com/o0yangsun/lerobot_h723) | Python middleware, LeRobot device classes, protocol codecs and host tests | \`review/latest-protocol\` |
-| [UserController](https://github.com/o0yangsun/UserController/tree/review/wire-regression) | Leader STM32H723 firmware and USB CDC receive path | \`review/wire-regression\` |
-| [Engineering_Robot_H723_](https://github.com/o0yangsun/Engineering_Robot_H723_/tree/review/pc-command-watchdog) | Vehicle/follower STM32H723 firmware and USB CDC receive path | \`review/pc-command-watchdog\` |
+| [lerobot_h723](https://github.com/o0yangsun/lerobot_h723) | Python middleware, LeRobot device classes, protocol codecs and host tests | `review/latest-protocol` |
+| [UserController](https://github.com/o0yangsun/UserController/tree/review/wire-regression) | Leader STM32H723 firmware and USB CDC receive path | `review/wire-regression` |
+| [Engineering_Robot_H723_](https://github.com/o0yangsun/Engineering_Robot_H723_/tree/review/pc-command-watchdog) | Vehicle/follower STM32H723 firmware and USB CDC receive path | `review/pc-command-watchdog` |
 
 ## Features
 
-- LeRobot plugin registration for \`ArmH723Leader\` and \`ArmH723Follower\`.
+- LeRobot plugin registration for `ArmH723Leader` and `ArmH723Follower`.
 - Shared frame encoding/decoding and USB serial transport.
 - Explicit joint naming, sign handling, affine mapping and configured target bounds.
 - Freshness checks and conservative host-side motion gates for invalid, stale or missing feedback.
@@ -56,14 +56,14 @@ The Python package is deliberately separate from both firmware projects. Firmwar
 
 Use Python 3.12 in a clean virtual environment. These checks do not require either H723 board.
 
-\`\`\`bash
+```bash
 git clone -b review/latest-protocol https://github.com/o0yangsun/lerobot_h723.git
 cd lerobot_h723
 python -m venv .venv
 # Linux/macOS:
 source .venv/bin/activate
 # Windows PowerShell:
-# .venv\\Scripts\\Activate.ps1
+# .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -e . draccus build twine
 
@@ -86,26 +86,28 @@ python examples/selftest_cli_draccus.py
 
 python -m build
 python -m twine check dist/*
-\`\`\`
+```
 
-The three-repository integration harness also exercises the firmware receive paths and downstream control branches using host stubs:
+The three-repository integration harness also exercises the firmware receive paths and downstream control branches using host stubs. In a workspace with all three repositories checked out at the pinned review commits, run it from this repository:
 
-\`\`\`bash
-python examples/selftest_cdc_receive_characterization.py
-\`\`\`
+```bash
+git clone -b review/pc-command-watchdog https://github.com/o0yangsun/Engineering_Robot_H723_.git ../Engineering_Robot_H723_
+git clone -b review/wire-regression https://github.com/o0yangsun/UserController.git ../UserController
+python examples/selftest_cdc_receive_characterization.py ../Engineering_Robot_H723_ ../UserController
+```
 
-The host harness verifies production-source logic, but its RTOS Topic, motor/servo I/O and hardware time sources are stubbed. It does not prove physical execution or timing.
+The script checks the exact firmware commit SHAs embedded in the test file; use those pinned revisions rather than arbitrary branch heads. The host harness verifies production-source logic, but its RTOS Topic, motor/servo I/O and hardware time sources are stubbed. It does not prove physical execution or timing.
 
 ### LeRobot compatibility
 
 The project is installed into an existing LeRobot environment rather than declaring LeRobot as a package dependency:
 
-\`\`\`bash
+```bash
 python -m pip install lerobot==0.7.1
 python -m pip install -e .
 python examples/check_upstream_compatibility.py
 python examples/check_upstream_cli.py
-\`\`\`
+```
 
 LeRobot 0.7.1 is an observed compatible test environment, not a guarantee for other versions. The CLI checks are offline and do not start a robot control loop.
 
@@ -118,7 +120,7 @@ See [deployment and reproducibility](docs/deployment.md) for the pinned toolchai
 - **DTR is a receive-session boundary, not an emergency stop.** The reviewed firmware paths clear queued receive data and incomplete frames while preserving the last accepted target.
 - **There is no wire-level session ID or sequence number.** DTR cannot distinguish a stale payload that the host deliberately retransmits after reopening from a genuinely new payload.
 - **Vehicle behavior:** the current production PC-control path retains and continues applying the last valid target. There is no production communication-age timeout in that path; the arm may continue moving toward the retained target.
-- **Leader behavior:** the existing 200 ms stale-target gate suppresses later PC goal writes after timeout. It does not command the current position. An explicit \`0x63 HOLD\` follows a separate current-position capture/write path.
+- **Leader behavior:** the existing 200 ms stale-target gate suppresses later PC goal writes after timeout. It does not command the current position. An explicit `0x63 HOLD` follows a separate current-position capture/write path.
 - A reconnect does not authorize motion. An independent emergency stop, supervision, mechanical safeguards and a reviewed re-arm procedure are required for hardware acceptance.
 
 Read [safety.md](docs/safety.md) and [release-checklist.md](docs/release-checklist.md) before any hardware work.
@@ -127,9 +129,9 @@ Read [safety.md](docs/safety.md) and [release-checklist.md](docs/release-checkli
 
 The current review evidence includes:
 
-- All 32 non-empty split positions of the vehicle \`0x21\` frame and all 34 split positions of the leader \`0x61\` frame in the DTR receive-session regression.
+- All 32 non-empty split positions of the vehicle `0x21` frame and all 34 split positions of the leader `0x61` frame in the DTR receive-session regression.
 - Vehicle production-source path from frame unpacking through Topic wrappers to the PC motor-control branch, with Topic and motor calls stubbed.
-- Leader production-source path distinguishing the 200 ms stale-target gate from explicit \`0x63 HOLD\`, with HAL tick and STS3215 I/O stubbed.
+- Leader production-source path distinguishing the 200 ms stale-target gate from explicit `0x63 HOLD`, with HAL tick and STS3215 I/O stubbed.
 - Hardware-free CI, package checks and pinned three-repository integration runs.
 
 See [three-repository regression evidence](docs/three-repo-regression.md) for commit pins, workflow links and limitations. The evidence is not a substitute for physical USB/RTOS/actuator acceptance.
