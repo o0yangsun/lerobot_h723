@@ -79,3 +79,16 @@ USB 初始化将 PCD speed 配置为 `PCD_SPEED_FULL`；CDC FS OUT packet size �
 - 未验证任何电机运动、急停或安全停机行为；
 - 未修改电机参数、控制限位、主分支或原始 vla 分支；
 - 未烧录固件、未合并 PR。
+
+
+## 8. CDC 接收缺陷特征测试
+
+新增 `examples/selftest_cdc_receive_characterization.py`，由三仓库 VLA integration workflow 调用。该脚本固定检出车辆和主臂 review SHA，提取两端实际 `CDC_Receive_HS` 回调，并提取车辆实际 `UnpackPCData` / `uppack_pc_cmd_arm_data` 解析函数，以 host stub 编译执行。
+
+脚本覆盖：
+- 车辆和主臂：在消费前连续调用两次真实 CDC 回调，确认单槽缓冲区只保留第二次数据；
+- 车辆：单回调完整 0x21 帧能被解析；
+- 车辆：将同一 0x21 帧拆成两个回调并分别消费，确认当前生产解析器无法跨回调保留部分帧；
+- 车辆：两帧在任务消费前连续到达，确认第一帧被覆盖。
+
+这些是对当前已存在缺陷的特征复现，不是功能通过，也没有更改生产固件。脚本通过后只代表缺陷被稳定复现；后续接入真正的队列/流解析器时，必须将断言改为验证修复后的行为。
