@@ -236,3 +236,25 @@ lerobot_h723 同一提交的 package 与 selftests job 已通过；upstream-smok
 - Hardware-free Push [50295178352](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295178352)：selftests 与 package success，upstream-smoke 为 advisory；PR [50295182711](https://github.com/o0yangsun/lerobot_h723/actions/runs/50295182711) 的 selftests 已通过，package 与 advisory job 当时仍在运行。
 
 结论：在 Host harness 中，DTR 清理对车辆与主臂生产解析器的所有帧切分位置均通过；这不替代真机 USB CDC / FreeRTOS 中断抢占和机械安全测试。
+
+## 13. 2026-12-18 DTR 之后的下游保持/超时语义审查
+
+本节只记录当前生产源码行为，不改变控制策略。
+
+### 车辆端 Engineering_Robot_H723_
+
+- TransmissionTask 在 DTR/overflow reset 时只清 queue 与 partial-frame parser，明确保留最后有效 receive_pc_cmd_arm_msg_data；每轮仍通过 transmission_topic_pub_push() 发布该结构。
+- DMmotorTask 每轮 sub_get_msg() 读取 pc_cmd_arm_pub；PC_based_Controller 分支持续把保留的 joint_pos 转为目标角，并调用 DMcontrol_motor_1..6 / DMcontrol_motor_7。
+- 该生产路径没有通信帧龄 timeout。也就是说，DTR 断流后会持续保持最后有效目标，直到新有效命令或控制模式变化。这符合当前“断流维持最后有效目标”的语义，但不是自动停机。
+- 源码：[TransmissionTask receive/reset 与发布](https://github.com/o0yangsun/Engineering_Robot_H723_/blob/d7484926df6c74e4757c4031ce8a5aec50d1ce85/USER/Task/Transmission/transmission_task.c#L150-L192)、[topic 发布](https://github.com/o0yangsun/Engineering_Robot_H723_/blob/d7484926df6c74e4757c4031ce8a5aec50d1ce85/USER/Task/Transmission/transmission_task.c#L350-L355)、[DMmotorTask PC 控制](https://github.com/o0yangsun/Engineering_Robot_H723_/blob/d7484926df6c74e4757c4031ce8a5aec50d1ce85/USER/Task/DMmotor/DMmotor_task.c#L547-L604)、[订阅实现](https://github.com/o0yangsun/Engineering_Robot_H723_/blob/d7484926df6c74e4757c4031ce8a5aec50d1ce85/USER/Task/DMmotor/DMmotor_task.c#L671-L678)。
+
+### 主臂端 UserController
+
+- 生产代码 usb_pc_write_timeout_ms 当前默认 200 ms。usb_pc_service() 在目标帧龄超过该值时结束堵转判定轮次；usb_pc_arm_write_apply() 超时后拒绝继续发送新的舵机目标写入。
+- 这个 stale-target timeout 本身不是“立即原位保持”：STS3215 仍可能继续执行内部已接收的最后一个 goal。
+- 立即把目标改为当前位置并清除目标有效标志的是显式 0x63 HOLD 路径 usb_pc_arm_hold_now()；DTR reset 当前不会合成或调用 0x63。
+- 源码：[200 ms timeout 与 service](https://github.com/o0yangsun/UserController/blob/3131d1801825a509624ecd8ce919f1a1e7380d5d/User/Module/Usb_Pc/usb_pc_link.c#L566-L579)、[write_apply stale gate](https://github.com/o0yangsun/UserController/blob/3131d1801825a509624ecd8ce919f1a1e7380d5d/User/Module/Usb_Pc/usb_pc_link.c#L596-L621)、[显式 HOLD](https://github.com/o0yangsun/UserController/blob/3131d1801825a509624ecd8ce919f1a1e7380d5d/User/Module/Usb_Pc/usb_pc_link.c#L887-L939)。
+
+### 当前结论
+
+DTR 是 USB CDC 接收会话边界，不是急停或安全停机命令。车辆端按既定语义保持最后有效目标；主臂端 200 ms timeout 停止后续目标写入，但不等同于主动将目标改为当前位置。若未来希望“断流后立即原位保持”，必须单独评审是否在 DTR close/reset 时触发 0x63、车辆端是否采用不同策略，以及超时阈值；本轮不擅自改变这两端既有语义。
