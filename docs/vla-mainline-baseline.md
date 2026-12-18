@@ -37,7 +37,7 @@ Review 分支的额外生产源码差异应被视为候选审查修改，而不�
 2. Engineering_Robot_H723_；
 3. UserController。
 
-EnginerrUp 的检出和兼容性测试已从 VLA 三仓库门禁中移除。其 `selftest_engineerup_compat.py`、`docs/engineerup-compat-review.md` 与 `review/shared_source_boundary.py` 保留为独立支线材料，不作为 VLA 主线通过条件，也不在本阶段继续扩展。
+EnginerrUp 的检出和兼容性测试已从 VLA 三仓库门禁中移除。其 `selftest_engineerup_compat.py`、`docs/engineerup-compat-review.md` 与 `review/shared_source_boundary.py` 已从 VLA 主线 PR 分支移出，并完整保留在独立归档分支 `review/engineerup-compat-archive`（基于本轮归档前的完整审查提交）。这些文件不作为 VLA 主线通过条件，本阶段不继续扩展 EnginerrUp。
 
 ## 4. 两块固件当前 USB CDC 接收路径（源码事实）
 
