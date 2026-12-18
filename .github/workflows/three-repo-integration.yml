@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: o0yangsun/UserController
-          ref: 3131d1801825a509624ecd8ce919f1a1e7380d5d
+          ref: 0ff4d64f66dc04091df65ef1c0ce684f574edcee
           path: leader
           persist-credentials: false
       - uses: actions/setup-python@v5
