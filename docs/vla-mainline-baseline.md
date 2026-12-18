@@ -8,9 +8,9 @@
 
 | 仓库 | 原始 VLA 分支 | VLA 分支提交 | 独立审查分支 | 已验证审查代码/测试基线 | 分支关系 |
 | --- | --- | --- | --- | --- | --- |
-| lerobot_h723 | main | e08e9867dca42479e4b22d1e368f84070b020303 | review/latest-protocol | f316b7e543e0f8aff4bc7efbdd5d50ef799864a1 | review 比 main 超前 183 个提交 |
+| lerobot_h723 | main | e08e9867dca42479e4b22d1e368f84070b020303 | review/latest-protocol | 530bec6520926281d54e9b981d057371ce50f091 | review 比 main 超前 186 个提交 |
 | Engineering_Robot_H723_ | vla | 2d8c1405bae271522f3c9a23014d2ca9d48fe50a | review/pc-command-watchdog | d7484926df6c74e4757c4031ce8a5aec50d1ce85 | review 比 vla 超前 51 个提交 |
-| UserController | vla | a7dad8c42ce23d5ddc36e5f7c7dee30d9c15a304 | review/wire-regression | 434716898404190fbe024cd30ecd70899ab8d2ee | review 比 vla 超前 43 个提交 |
+| UserController | vla | a7dad8c42ce23d5ddc36e5f7c7dee30d9c15a304 | review/wire-regression | a27acabd1f442f64da54553c0bf10ddd57cde437 | review 比 vla 超前 44 个提交 |
 
 Engineering_Robot_H723_ 的 main 与 vla 已分叉（main 有 7 个独有提交，vla 有 4 个独有提交）。本轮以明确的 `vla` 为 VLA 固件基线，不将 main 合并进来。UserController 的 vla 是 main 的后继分支。lerobot_h723 的 PR #2 仍为 Draft、未合并。
 
@@ -151,3 +151,21 @@ Host 与交叉编译：
 真实 CDC_Control_HS 回调 host harness 已按 STM32 middleware 的完整 SetupReq 布局验证 wValue 偏移；Python serial transport 57 项、lifecycle 25 项通过。Linux PTY 仅验证通用串口 I/O，不代表 USB CDC DTR 真机测试。
 
 仍需保留：没有 wire-level session ID/sequence，DTR 不能阻止主机在新会话主动重发旧 payload；车辆 watchdog 仍为离线模型，200 ms 不是部署阈值；没有真机 USB/RTOS 时序、拔插、运动或急停验证。原始 main/vla 未修改、未烧录、未合并，PR #2 仍为 open Draft。
+
+
+## 11. 2026-12-18 DTR 与生产接收任务的组合验证
+
+最新 review 基线：Python lerobot_h723 review/latest-protocol 为 530bec6520926281d54e9b981d057371ce50f091（main ahead 186）；车辆 Engineering_Robot_H723_ review/pc-command-watchdog 为 d7484926df6c74e4757c4031ce8a5aec50d1ce85（vla ahead 51）；主臂 UserController review/wire-regression 为 a27acabd1f442f64da54553c0bf10ddd57cde437（vla ahead 44）。
+
+本阶段补齐了此前缺失的组合测试：不再分别测试 DTR callback、CDC queue 和 task parser，而是把真实 CDC_Control_HS、真实 CDC_Receive_HS、生产 SPSC queue 与生产 task-side frame parser 连接在同一个 Host harness 中。
+
+- 车辆端测试真实 transmission_task.c parser：DTR close 前已排队的完整旧目标和 parser partial frame 均被清除；重连后的旧帧后缀不能拼接成有效目标；新完整目标正常被接受。
+- 主臂端测试真实 usb_pc_rx_stream_feed() 与 usb_pc_handle_rx()：旧队列目标和 partial frame 被清除，旧帧后缀不刷新目标 freshness，新完整 0x61 帧正常更新目标。
+- 两端均检查 DTR 重复状态、RTS-only 变化、epoch 递增，以及 reset 期间保留最后有效目标。
+
+验证记录：
+- 主臂 Host 生产路径：[50294190177](https://github.com/o0yangsun/UserController/actions/runs/50294190177) success；Debug/Release：[50294199182](https://github.com/o0yangsun/UserController/actions/runs/50294199182) success。
+- 三仓库 push integration：[50294376325](https://github.com/o0yangsun/lerobot_h723/actions/runs/50294376325) success；PR integration：[50294383443](https://github.com/o0yangsun/lerobot_h723/actions/runs/50294383443) success。
+- Hardware-free selftests/package：[50294376337](https://github.com/o0yangsun/lerobot_h723/actions/runs/50294376337)、[50294383489](https://github.com/o0yangsun/lerobot_h723/actions/runs/50294383489)：selftests 与 package success；upstream-smoke 为 advisory。
+
+结论：review 分支上的 DTR -> CDC queue -> 生产解析器组合 Host 测试通过；不能据此声称真实 USB/FreeRTOS 时序或真机重连已通过。Wire-level session ID/sequence 仍不存在；车辆 watchdog 未接入生产任务，200 ms 不是部署阈值。没有烧录、机械运动或急停测试；原始 main/vla 不变，PR #2 保持 Draft。
