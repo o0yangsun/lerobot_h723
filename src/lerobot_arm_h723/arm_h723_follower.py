@@ -600,7 +600,7 @@ class ArmH723Follower(Robot):
             logger.debug("%s 注册相机预览失败（忽略）：%s", self, e)
 
     def connect(self, calibrate: bool = True) -> None:
-        if self.link is not None:
+        if self.link is not None or any(cam.is_connected for cam in self.cameras.values()):
             raise DeviceAlreadyConnectedError(f"{self} 已连接")
 
         # A previous USB session cannot authorize motion in a new one.
@@ -609,45 +609,64 @@ class ArmH723Follower(Robot):
         self.last_frame_mono = 0.0
         self._stale_since = None
         self._motion_fault = False
-        self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
-        for cam in self.cameras.values():
-            cam.connect()
-        self._register_camera_previews()
-        self.configure()
-
-        deadline = time.perf_counter() + self.config.connect_timeout_s
-        while time.perf_counter() < deadline:
-            if self.link.latest(ID_FOLLOWER_UP) is not None:
-                break
-            time.sleep(0.05)
-
-        if self.link.latest(ID_FOLLOWER_UP) is None:
-            logger.warning(
-                "%s 已打开 %s，但 %.1fs 内没收到 0x20 帧。请检查：① 车端 USB 是否插好 "
-                "② 串口号 ③ 车端 TransmissionTask 是否在跑 ArmJointDataPack()",
-                self,
-                self.config.port,
-                self.config.connect_timeout_s,
-            )
-        else:
-            logger.info("%s 已连接（%.1f Hz 上报，%d 路）", self, self.link.rx_hz(ID_FOLLOWER_UP), len(self.joint_names))
-
-        logger.warning(
-            "⚠️ 请确认车端 sw3 已拨到【上位机/PC 档】、sw1 已拨到【使能】—— "
-            "这两件事 PC 侧控制不了，没拨对时本类会正常发数据但从臂不会动。"
-        )
-
-        # ★ 回巢的「巢位」在这里**只做标记**，真正的捕获放在第一次 get_observation()
-        #   —— 因为 connect() 只是等到"有帧"，并没有解码过姿态。第一条 episode 的
-        #   第一次观测 = 你开录时臂所在的位置，正是"巢"该有的语义。
+        self._last_obs_raw_rad = [0.0]*FOLLOWER_WIRE_JOINTS
+        self._last_obs_pos_rad = [0.0]*FOLLOWER_WIRE_JOINTS
+        self._last_obs_gripper = GRIPPER_OPEN
+        self._last_obs_gripper_rad = None
+        self._last_obs_gripper_tor = None
+        self._last_cmd_rad = [0.0]*FOLLOWER_WIRE_JOINTS
+        self._last_cmd_gripper = GRIPPER_OPEN
         self._nest_rad = None
-        self._nest_pending = bool(self.config.home_on_episode_end)
-        if self._nest_pending:
-            logger.info(
-                "%s 回巢已启用（速度 %.0f°/s，夹爪 %s）；巢位将取【第一条 episode 开始时的"
-                "实测姿态】。要固定巢位请设 home_target_deg_csv。",
-                self, self.config.home_speed_deg_s, self.config.home_gripper,
+        self._nest_pending = False
+        try:
+            self.link = SerialLink(self.config.port, self.config.baudrate, name=self.name)
+            for cam in self.cameras.values():
+                cam.connect()
+            self.configure()
+
+            deadline = time.perf_counter() + self.config.connect_timeout_s
+            while time.perf_counter() < deadline:
+                if self.link.latest(ID_FOLLOWER_UP) is not None:
+                    break
+                time.sleep(0.05)
+
+            if self.link.latest(ID_FOLLOWER_UP) is None:
+                logger.warning(
+                    "%s 已打开 %s，但 %.1fs 内没收到 0x20 帧。请检查：① 车端 USB 是否插好 "
+                    "② 串口号 ③ 车端 TransmissionTask 是否在跑 ArmJointDataPack()",
+                    self,
+                    self.config.port,
+                    self.config.connect_timeout_s,
+                )
+            else:
+                logger.info("%s 已连接（%.1f Hz 上报，%d 路）", self, self.link.rx_hz(ID_FOLLOWER_UP), len(self.joint_names))
+
+            logger.warning(
+                "⚠️ 请确认车端 sw3 已拨到【上位机/PC 档】、sw1 已拨到【使能】—— "
+                "这两件事 PC 侧控制不了，没拨对时本类会正常发数据但从臂不会动。"
             )
+
+            # ★ 回巢的「巢位」在这里**只做标记**，真正的捕获放在第一次 get_observation()
+            #   —— 因为 connect() 只是等到"有帧"，并没有解码过姿态。第一条 episode 的
+            #   第一次观测 = 你开录时臂所在的位置，正是"巢"该有的语义。
+            self._nest_rad = None
+            self._nest_pending = bool(self.config.home_on_episode_end)
+            if self._nest_pending:
+                logger.info(
+                    "%s 回巢已启用（速度 %.0f°/s，夹爪 %s）；巢位将取【第一条 episode 开始时的"
+                    "实测姿态】。要固定巢位请设 home_target_deg_csv。",
+                    self, self.config.home_speed_deg_s, self.config.home_gripper,
+                )
+            if not self.link.is_open:
+                raise OSError("Serial transport fault during connection")
+            self._register_camera_previews()
+        except BaseException:
+            # Rollback only: never invoke motion/hold/enable cleanup.
+            try:
+                self._release_resources()
+            except Exception:
+                logger.exception("%s startup rollback incomplete; explicit cleanup required", self)
+            raise
 
     @property
     def is_calibrated(self) -> bool:
@@ -665,6 +684,24 @@ class ArmH723Follower(Robot):
         # 且都是 volatile，调试器可在线改 —— PC 侧不做写配置，避免两处参数打架。
         pass
 
+    def _release_resources(self) -> None:
+        errors = []
+        if self.link is not None:
+            try:
+                self.link.close()
+            except Exception as e:
+                errors.append(e)
+            else:
+                self.link = None
+        for cam in self.cameras.values():
+            try:
+                if cam.is_connected:
+                    cam.disconnect()
+            except Exception as e:
+                errors.append(e)
+        if errors:
+            raise ExceptionGroup("Follower resource cleanup incomplete",errors)
+
     def disconnect(self, *, hold_position: bool = False) -> None:
         """Close without replacing the vehicle command by default.
 
@@ -673,6 +710,7 @@ class ArmH723Follower(Robot):
         fresh-position hold behavior via hold_position=True.
         """
         if self.link is None:
+            self._release_resources()
             return
         # Graceful close differs from an unexpected communication outage.
         # Preserve the existing current-position hold only with a fresh decoded
@@ -700,11 +738,7 @@ class ArmH723Follower(Robot):
                 logger.warning("%s disconnect: no explicit fresh hold requested/available; leave firmware cache unchanged", self)
         except Exception as e:  # noqa: BLE001
             logger.warning("%s disconnect hold failed: %s", self, e)
-        self.link.close()
-        self.link = None
-        for cam in self.cameras.values():
-            if cam.is_connected:
-                cam.disconnect()
+        self._release_resources()
         logger.info("%s 已断开", self)
 
     # ------------------------------------------------------------------ 读
