@@ -11,8 +11,8 @@ import subprocess
 import sys
 import tempfile
 
-VEHICLE_SHA = "770e2bf42ebbdb11cd5b2cbbc69badd9f6a9fdfd"
-LEADER_SHA = "da1974a9eb6500eea6e00897384640ea3227c22e"
+VEHICLE_SHA = "d7484926df6c74e4757c4031ce8a5aec50d1ce85"
+LEADER_SHA = "434716898404190fbe024cd30ecd70899ab8d2ee"
 vehicle, leader = map(Path, sys.argv[1:3])
 
 
@@ -436,8 +436,14 @@ void test_init(void) {
     s_cdc_dtr_asserted = 0u;
 }
 int test_control(uint16_t state) {
-    uint8_t pbuf[2] = {(uint8_t)state, (uint8_t)(state >> 8)};
-    return CDC_Control_HS(CDC_SET_CONTROL_LINE_STATE, pbuf, 0u);
+    /* STM32 USBD_CDC_Setup passes the full SetupReq when wLength == 0:
+     * bmRequestType, bRequest, wValue[0..1], wIndex[0..1], wLength[0..1]. */
+    uint8_t setup[8] = {
+        0x21u, CDC_SET_CONTROL_LINE_STATE,
+        (uint8_t)state, (uint8_t)(state >> 8),
+        0u, 0u, 0u, 0u
+    };
+    return CDC_Control_HS(CDC_SET_CONTROL_LINE_STATE, setup, 0u);
 }
 int test_push(uint32_t tick) {
     const uint8_t bytes[3] = {0xFFu, 0x05u, 0x21u};
