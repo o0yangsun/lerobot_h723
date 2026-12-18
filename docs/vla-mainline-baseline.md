@@ -9,7 +9,7 @@
 | 仓库 | 原始 VLA 分支 | VLA 分支提交 | 独立审查分支 | 审查分支提交 | 分支关系 |
 | --- | --- | --- | --- | --- | --- |
 | lerobot_h723 | main | e08e9867dca42479e4b22d1e368f84070b020303 | review/latest-protocol | bd63e0feaa20dd12b2cb621dbae707218350d735 | review 比 main 超前 146 个提交 |
-| Engineering_Robot_H723_ | vla | 2d8c1405bae271522f3c9a23014d2ca9d48fe50a | review/pc-command-watchdog | fe41b94880f46083fd47309a497d3501d8011c58 | review 比 vla 超前 37 个提交 |
+| Engineering_Robot_H723_ | vla | 2d8c1405bae271522f3c9a23014d2ca9d48fe50a | review/pc-command-watchdog | 5752bfb3c5aef1bb400ff7eab5bd0163f36ed786 | review 比 vla 超前 45 个提交 |
 | UserController | vla | a7dad8c42ce23d5ddc36e5f7c7dee30d9c15a304 | review/wire-regression | 18a3e885fb014a6a73af05ae6b5c59cbbc2aef5d | review 比 vla 超前 25 个提交 |
 
 Engineering_Robot_H723_ 的 main 与 vla 已分叉（main 有 7 个独有提交，vla 有 4 个独有提交）。本轮以明确的 `vla` 为 VLA 固件基线，不将 main 合并进来。UserController 的 vla 是 main 的后继分支。lerobot_h723 的 PR #2 仍为 Draft、未合并。
@@ -41,58 +41,64 @@ EnginerrUp 的检出和兼容性测试已从 VLA 三仓库门禁中移除。其 
 
 ## 4. 两块固件当前 USB CDC 接收路径（源码事实）
 
-车辆和主臂两仓库的 `USB_DEVICE/App/usbd_cdc_if.c` 当前都使用同一类单槽接收 mailbox：
-- `USB_Received_Data[APP_RX_DATA_SIZE]`，`APP_RX_DATA_SIZE=2048)；
-- `USB_Received_Len`；
-- `volatile USB_Data_Ready_Flag)。
+原始 `vla` 分支的车辆和主臂都曾使用单槽 mailbox；本轮只在车辆独立审查分支落实了接收队列候选，原始 `vla` 与主臂审查分支尚未改动。
 
-`CDC_Receive_HS` 每次回调把当前 Buf/Len 复制到同一个全局数组，更新长度和 ready flag，然后立即调用 `USBD_CDC_ReceivePacket` 重新接收。新到的数据会覆盖上一个尚未消费的数据，没有事件队列或独立快照。
+USB 初始化将 PCD speed 配置为 `PCD_SPEED_FULL`；CDC FS OUT packet size 为 64 字节。应用 buffer 的 2048 字节大小并不表示单次回调能保存多包事件。USB OUT 回调由 `USBD_CDC_DataOut` 同步调用；OTG_HS IRQ handler 调用 `HAL_PCD_IRQHandler`。IRQ priority 为 5，FreeRTOS `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` 也是 5。本轮车辆队列采用 lock-free C11 SPSC 原子索引，不在 ISR 中调用 FreeRTOS API；任务在处理故障/事件边界时短暂屏蔽 USB IRQ。
 
-USB 初始化将 PCD speed 配置为 `PCD_SPEED_FULL`；CDC FS OUT packet size 为 64 字节。应用 buffer 的 2048 字节大小并不表示单次回调能保存多包事件。USB OUT 回调由 `USBD_CDC_DataOut` 同步调用；OTG_HS IRQ handler 调用 `HAL_PCD_IRQHandler`。IRQ priority 为 5，FreeRTOS `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` 也是 5。这个优先级关系使 ISR-safe RTOS API 值得进一步评估，但尚不等于已经验证了具体队列实现和调用约束。
+### 4.1 从臂消费端：review 分支已接入候选队列
 
-### 4.1 从臂消费端
+车辆审查分支 `5752bfb` 新增 `USB_DEVICE/App/usb_cdc_rx_queue.h`：
+- 每个事件保存接收 tick、transport epoch、长度和最多 64 字节数据；
+- 环形队列深度 32，保留一个空槽区分满/空，因此可用容量为 31 个 CDC OUT packet；
+- USB ISR 只复制当前包并发布 head；队列满或长度异常时置 fault latch，不覆盖未消费事件；
+- USB reset/disconnect 只置 link-reset latch；
+- `TransmissionTask_Entry` 在 task context 处理 fault，清空待处理队列、递增 epoch、清空部分帧缓存，但不清零最后一条有效的 `receive_pc_cmd_arm_msg_data`；
+- task-side stream parser 跨 CDC event 重组完整帧，再调用原有 `UnpackPCData()` 做 checksum、ID 和 payload 解析；完整帧解析前不更新目标。
 
-`TransmissionTask_Entry` 轮询 `USB_Data_Ready_Flag`，随后调用 `UnpackPCData()`，解析结束后才清零 `USB_Received_Len` 和 ready flag。解析函数每次调用都会重置本地解析状态和 `Rx_data`，因此跨两个 CDC 回调拆分的帧不会被保留为一个连续字节流。若 USB 回调在任务解析期间再次写入同一个全局数组，任务可能读取到被覆盖的数据；若新回调发生在任务清 flag 的竞态窗口，新事件也可能被清掉。
+task 在弹出事件后再次检查 reset/overflow latch，并在单个事件的 parser dispatch 周围短暂屏蔽 USB IRQ，避免 reset 与事件提交竞态。车辆 review 分支的 `transmission_topic_pub_push` 仍发布最后已接受的目标，因此这项候选修复没有把断流行为改成自动归零。
 
-### 4.2 主臂消费端
+原始车辆 `vla` 分支仍是旧单槽接收实现；队列只存在于独立审查分支，尚未合并或烧录。
 
-`usb_pc_handle_rx()` 从全局数组取指针和长度，然后清除 ready flag/len，再继续校验和解析；它没有先把数据复制到任务私有快照。USB 回调仍可能在解析过程中覆盖该数组。主臂当前服务函数轮询该单槽 mailbox，没有接入 review-only stream/queue 模型。
+### 4.2 主臂消费端：仍待修复
+
+`UserController/review/wire-regression` 的 `usb_pc_handle_rx()` 仍从全局数组取指针和长度，清除 ready flag/len 后继续校验和解析；没有先复制到任务私有快照。实际 CDC 回调仍可能覆盖尚未消费的数据。主臂的 review-only stream/queue 模型尚未接入生产接收路径。
 
 ## 5. 已有 review 模型的边界
 
-`review/watchdog/rx_ownership_review.h`、`rx_pipeline_review.h` 和主臂对应模型都明确要求外部串行化；模型注释明确指出尚未实现 ISR port。它们使用可信的 synthetic epoch/tick/sequence 元数据，不是当前 USB wire protocol 的字段。
+`review/watchdog/rx_ownership_review.h`、`rx_pipeline_review.h` 和主臂对应模型仍是离线模型，要求外部串行化，尚未实现 ISR port。车辆生产审查分支现已使用独立的 `usb_cdc_rx_queue.h`，不要把该 SPSC 实现与旧 review model 混为一谈。
 
-`pc_command_watchdog.h` 是无硬件状态机模型。车辆 `transmission_task.c` 和主臂 `usb_pc_link.c` 尚未把这些模型接入生产接收/控制路径。模型测试通过不能解释为固件已经具备通信超时、会话识别或重连防旧命令重放。
+`pc_command_watchdog.h` 仍是无硬件状态机模型，尚未接入车辆或主臂生产控制路径。车辆 review 分支队列事件已有接收 tick 和本地 epoch，但还没有实际的命令超时/重新授权状态机。模型测试通过不能解释为固件已经具备完整的通信超时、wire-level 会话识别或重连防旧命令重放。
 
 ## 6. 下一步无硬件工作
 
-1. 为两端真实 `CDC_Receive_HS` 回调建立 host extraction test，复现两包覆盖、任务消费竞态边界与拆包帧丢失；测试必须明确标注为 defect reproduction，不伪装成修复。
-2. 根据已确认的 64-byte OUT packet、IRQ priority 与 FreeRTOS syscall threshold，设计真正 ISR-safe 的固定容量接收队列和任务侧 stream parser；单独测试分包、粘包、队列满、reset 和溢出。
-3. 在 review 分支上验证 transport epoch 的来源和断开/重置事件；wire 帧本身没有来源身份或 session epoch，不能仅靠现有帧内容伪造可靠会话身份。
-4. 在决定队列溢出后的重新授权行为、断流期间下游控制策略之前，只完成离线候选与回归测试；不把候选策略直接接入电机控制任务。
+1. 将车辆 queue/stream 候选的 host 测试扩展到所有仍支持的接收 ID（0x12、0x14、0x21、0x38），覆盖多帧粘包、坏 checksum、非法长度、连续 reset 和队列满。
+2. 在 UserController review 分支实现同样的 ISR-safe 接收事件所有权和 task-side stream parser；当前主臂仍有真实单槽覆盖问题。
+3. 将车辆/主臂的 transport epoch 与 timeout 状态机接起来，确保无效帧和旧缓存不刷新有效期；保留最后有效 payload，不擅自改变下游控制行为。
+4. reconnect 防旧目标目前仍有 wire-level 限制：现有帧没有 session ID/sequence。USB reset 可以清除设备端队列，但不能仅凭现有帧识别主机在重连后主动重发的旧目标；需要在后续决定是否增加握手/会话标识，或明确由 Python 端 flush 并重置 action 状态。
+5. 在队列溢出后的重新授权行为、超时阈值和断流期间下游控制策略得到确认之前，只完成离线候选与回归测试；不把候选策略直接接入电机控制任务。
 
 ## 7. 未执行项目
 
 - 未运行真机 USB 拔插、重连、吞吐和丢包测试；
 - 未验证 USB IRQ 与 FreeRTOS 任务的真实抢占时序；
-- 未将 queue/stream/watchdog 模型接入生产固件；
+- 车辆 review 分支已接入候选 CDC queue/stream；原始 vla 分支未接入，主臂 review 分支仍未接入；watchdog 模型未接入生产控制路径；
 - 未验证任何电机运动、急停或安全停机行为；
 - 未修改电机参数、控制限位、主分支或原始 vla 分支；
 - 未烧录固件、未合并 PR。
 
 
-## 8. CDC 接收缺陷特征测试
+## 8. CDC 接收特征测试
 
-新增 `examples/selftest_cdc_receive_characterization.py`，由三仓库 VLA integration workflow 调用。该脚本固定检出车辆和主臂 review SHA，提取两端实际 `CDC_Receive_HS` 回调，并提取车辆实际 `UnpackPCData` / `uppack_pc_cmd_arm_data` 解析函数，以 host stub 编译执行。
+新增 `examples/selftest_cdc_receive_characterization.py`，由三仓库 VLA integration workflow 调用。脚本固定检出车辆和主臂 review SHA，提取两端实际 `CDC_Receive_HS` 回调、车辆实际 SPSC queue、`pc_rx_stream_feed` 和原有 `UnpackPCData`，以 host stub 编译执行。
 
 脚本覆盖：
-- 车辆和主臂：在消费前连续调用两次真实 CDC 回调，确认单槽缓冲区只保留第二次数据；
-- 车辆：单回调完整 0x21 帧能被解析；
-- 车辆：将同一 0x21 帧拆成两个回调并分别消费，确认当前生产解析器无法跨回调保留部分帧；
-- 车辆：两帧在任务消费前连续到达，确认第一帧被覆盖。
+- 车辆：两个 CDC 回调事件在 task 消费前都保留，顺序和 tick/epoch 正确；
+- 车辆：跨两个 CDC 回调的 0x21 半帧能够在 task stream parser 中重组；
+- 车辆：坏 checksum 不替换最后有效目标；
+- 车辆：USB reset 清除旧 partial frame，后续只有新的完整帧才能更新目标；
+- 主臂：实际 CDC callback 仍复现单槽覆盖问题，作为下一阶段待修复项。
 
-这些是对当前已存在缺陷的特征复现，不是功能通过，也没有更改生产固件。脚本通过后只代表缺陷被稳定复现；后续接入真正的队列/流解析器时，必须将断言改为验证修复后的行为。
-
+该脚本验证的是车辆 review 分支候选实现；不代表原始 vla 分支已经修复，也不代表主臂已修复。
 
 ## 9. 本轮三仓库主线门禁结果
 
@@ -105,11 +111,11 @@ USB 初始化将 PCD speed 配置为 `PCD_SPEED_FULL`；CDC FS OUT packet size �
 | push | Hardware-free checks | 50277354798 | selftests / package / upstream-smoke 全部 success |
 | pull_request | Hardware-free checks | 50277361646 | selftests / package / upstream-smoke 全部 success |
 
-最新三仓库 integration 的实际 CDC 特征测试输出：
-- vehicle 与 leader 的实际 `CDC_Receive_HS` 都复现“任务消费前第二包覆盖第一包”；
-- vehicle 实际 `UnpackPCData` 可解析完整单回调 0x21 帧；
-- vehicle 实际解析器无法跨两个回调保存半帧；
-- 两个完整回调在任务消费前连续到达时，只解析到最后一帧。
+最新三仓库 integration 的实际 CDC 特征测试输出已更新为：
+- vehicle review branch 的 SPSC queue 保留多个回调事件，task stream parser 可重组跨包 0x21 帧；
+- 坏 checksum 不替换 last-valid target；
+- USB reset/overflow flush 会清除 queued/partial 数据并推进本地 epoch，同时保留最后有效目标；
+- leader review branch 的实际 callback 仍复现单槽覆盖。
 
 首次 CI 失败是测试脚本的函数提取器命中了 C 函数前置声明，导致 host harness 错误地包含了任务入口；已改为只匹配函数定义，并在上述 push 与 PR 两组 CI 中重新通过。该失败是测试夹具问题，不是固件源码编译失败。
 
