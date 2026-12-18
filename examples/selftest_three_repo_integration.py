@@ -17,8 +17,8 @@ from lerobot_arm_h723.arm_h723_leader import ArmH723Leader, ArmH723LeaderConfig
 from lerobot_arm_h723.arm_h723_follower import ArmH723Follower, ArmH723FollowerConfig
 from lerobot.utils.errors import DeviceNotConnectedError
 
-CAR_SHA="12cff358a2ef9f5a2885f895806a86bfcdabfffb"
-LEADER_SHA="f174eee26208a2ef2e09fa1edd89552a4b874ffa"
+CAR_SHA="d7484926df6c74e4757c4031ce8a5aec50d1ce85"
+LEADER_SHA="434716898404190fbe024cd30ecd70899ab8d2ee"
 car,leader=map(Path,sys.argv[1:3])
 for path,sha in ((car,CAR_SHA),(leader,LEADER_SHA)):
     actual=subprocess.check_output(["git","-C",str(path),"rev-parse","HEAD"],text=True).strip()
