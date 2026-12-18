@@ -1,4 +1,4 @@
-name: Pinned multi-repository host integration
+name: Pinned three-repository VLA host integration
 on:
   push:
   pull_request:
@@ -25,15 +25,6 @@ jobs:
           ref: 18a3e885fb014a6a73af05ae6b5c59cbbc2aef5d
           path: leader
           persist-credentials: false
-      - name: Fetch pinned EnginerrUp communication source without submodules
-        run: |
-          git init engineerup
-          git -C engineerup remote add origin https://github.com/o0yangsun/EnginerrUp.git
-          git -C engineerup sparse-checkout init --cone
-          git -C engineerup sparse-checkout set src/rm_communication/bubble_protocol
-          git -C engineerup fetch --no-tags --no-recurse-submodules --depth=1 origin a6c3823113e779410baf28fb04abbbf77cc2a526
-          git -C engineerup -c submodule.recurse=false checkout --detach FETCH_HEAD
-          test "$(git -C engineerup rev-parse HEAD)" = a6c3823113e779410baf28fb04abbbf77cc2a526
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -43,7 +34,6 @@ jobs:
           git -C python rev-parse HEAD
           git -C vehicle rev-parse HEAD
           git -C leader rev-parse HEAD
-          git -C engineerup rev-parse HEAD
           cc --version
       - name: Run pinned firmware host regressions
         run: |
@@ -66,6 +56,3 @@ jobs:
       - name: Run cross-language integration
         working-directory: python
         run: python examples/selftest_three_repo_integration.py ../vehicle ../leader
-      - name: Run EnginerrUp shared endpoint compatibility
-        working-directory: python
-        run: python examples/selftest_engineerup_compat.py ../engineerup ../vehicle
