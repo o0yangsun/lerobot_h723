@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 VEHICLE_SHA = "d7484926df6c74e4757c4031ce8a5aec50d1ce85"
-LEADER_SHA = "434716898404190fbe024cd30ecd70899ab8d2ee"
+LEADER_SHA = "a27acabd1f442f64da54553c0bf10ddd57cde437"
 vehicle, leader = map(Path, sys.argv[1:3])
 
 
