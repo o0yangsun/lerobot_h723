@@ -794,6 +794,249 @@ int main(void) {{
         subprocess.run([str(exe)], check=True)
 
 
+
+
+def test_leader_timeout_hold(root, leader):
+    """Execute production 0x61 parser, service, stale gate, write gate and 0x63 HOLD."""
+    link = (leader / "User/Module/Usb_Pc/usb_pc_link.c").read_text(encoding="utf-8")
+    algorithm = (leader / "User/Task/Algorithm/algorithm_task.c").read_text(encoding="utf-8")
+    service_call = algorithm.index("        usb_pc_service();")
+    apply_call = algorithm.index("        (void)usb_pc_arm_write_apply();")
+    assert service_call < apply_call, "AlgorithmTask must receive/service before applying the target"
+
+    functions = "\n".join(
+        extract(link, sig) for sig in (
+            "static uint8_t usb_pc_check_ok(const uint8_t *b, uint8_t dlen)",
+            "static void usb_pc_handle_rx(void)",
+            "static void usb_pc_rx_stream_reset(void)",
+            "static void stall_round_end(void)",
+            "void usb_pc_service(void)",
+            "static float clamp_soft(uint8_t i, float deg)",
+            "uint8_t usb_pc_arm_write_apply(void)",
+            "uint8_t usb_pc_arm_hold_now(void)",
+        )
+    )
+    target_payload = struct.pack("<7i", 1745, 0, 0, 0, 0, 0, 0) + b"\x01"
+    target_prefix = bytes((0xFF, 0x05, 0x61, len(target_payload))) + target_payload
+    check_sum = sum(target_prefix) & 0xFF
+    acc = address = 0
+    for value in target_prefix:
+        acc = (acc + value) & 0xFF
+        address = (address + acc) & 0xFF
+    target = target_prefix + bytes((check_sum, address))
+    hold_payload = b"\x01"
+    hold_prefix = bytes((0xFF, 0x05, 0x63, len(hold_payload))) + hold_payload
+    check_sum = sum(hold_prefix) & 0xFF
+    acc = address = 0
+    for value in hold_prefix:
+        acc = (acc + value) & 0xFF
+        address = (address + acc) & 0xFF
+    hold = hold_prefix + bytes((check_sum, address))
+
+    preamble = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+#define STS3215_NUM 7u
+#define USB_PC_HEAD 0xFFu
+#define USB_PC_ADDR 0x05u
+#define USB_PC_ID_ARM_TARGET 0x61u
+#define USB_PC_ID_ARM_ENABLE 0x62u
+#define USB_PC_ID_ARM_HOLD 0x63u
+#define USB_PC_ID_ARM_BEEP 0x64u
+#define USB_PC_DOWN_TARGET_LEN 29u
+#define USB_PC_DOWN_ENABLE_LEN 1u
+#define USB_PC_DOWN_HOLD_LEN 1u
+#define USB_PC_DOWN_BEEP_LEN 3u
+#define USB_PC_SCALE 10000.0f
+#define USB_PC_RAD2DEG 57.29577951308232f
+typedef struct {
+    uint8_t data[64];
+    uint16_t len;
+    uint32_t tick_ms;
+    uint32_t epoch;
+} usb_cdc_rx_event_t;
+typedef struct {
+    uint8_t bytes[65];
+    uint16_t used;
+    uint32_t first_tick_ms;
+} usb_pc_rx_stream_t;
+static usb_pc_rx_stream_t s_usb_pc_rx_stream;
+static uint32_t s_usb_pc_rx_epoch=1u;
+static uint32_t fake_tick;
+uint32_t HAL_GetTick(void) { return fake_tick; }
+#define taskENTER_CRITICAL() ((void)0)
+#define taskEXIT_CRITICAL() ((void)0)
+static uint8_t USBD_CDC_RxTakeFault(uint32_t *epoch) { *epoch=s_usb_pc_rx_epoch; return 0u; }
+static uint8_t USBD_CDC_RxReceive(usb_cdc_rx_event_t *event) { (void)event; return 0u; }
+
+static uint8_t USB_Received_Data[256], USB_Data_Ready_Flag;
+static uint32_t USB_Received_Len;
+static uint32_t usb_pc_rx_bad_cnt, usb_pc_rx_cnt, usb_pc_last_id;
+static volatile float usb_pc_target_deg[STS3215_NUM];
+static volatile uint8_t usb_pc_target_flag, usb_pc_hold_req;
+static volatile uint8_t usb_pc_beep_req, usb_pc_beep_code, usb_pc_beep_repeat, usb_pc_beep_drive;
+static volatile int8_t usb_pc_enable_req=-1;
+static uint32_t s_last_target_ms, s_rx_frame_tick_ms;
+static uint8_t s_rx_frame_tick_valid;
+static uint32_t usb_pc_tick, s_last_report_ms;
+static uint16_t usb_pc_report_ms=10000u, usb_pc_write_timeout_ms=200u;
+static uint8_t sts3215_locked=1u;
+static volatile uint32_t usb_pc_write_stale_cnt, usb_pc_write_reject_cnt;
+static volatile uint32_t usb_pc_consist_err_cnt, usb_pc_write_stall_cnt;
+static volatile uint32_t usb_pc_stall_unload_cnt, usb_pc_stall_retry_cnt;
+static volatile uint32_t usb_pc_write_stall_skip_cnt, usb_pc_write_cnt, usb_pc_hold_cnt;
+static volatile float usb_pc_consist_err_ticks, usb_pc_consist_tol_ticks=50.0f;
+static volatile uint8_t usb_pc_write_max_joints=7u, usb_pc_stall_unload=1u;
+static volatile float usb_pc_write_limit_deg=10.0f, usb_pc_write_eps_deg=0.1f;
+static volatile float usb_pc_stall_eps_deg=0.3f, usb_pc_stall_retry_deg=3.0f;
+static volatile uint16_t usb_pc_stall_window_ms=0u, usb_pc_stall_retry_ms=1000u;
+static volatile uint16_t usb_pc_write_speed=170u;
+static volatile uint8_t usb_pc_write_acc=0u;
+static volatile float usb_pc_soft_min_deg[STS3215_NUM], usb_pc_soft_max_deg[STS3215_NUM];
+static volatile float usb_pc_last_write_deg[STS3215_NUM];
+static volatile uint8_t usb_pc_last_write_idx;
+static float current_deg[STS3215_NUM], goto_goal[STS3215_NUM];
+static unsigned goto_count, report_count;
+static int read_fail_idx=-1;
+static uint8_t s_stall_ep[STS3215_NUM], s_stalled[STS3215_NUM];
+static float s_stall_ref_deg[STS3215_NUM], s_stall_tgt_deg[STS3215_NUM];
+static uint32_t s_stall_ref_ms[STS3215_NUM], s_stall_ms[STS3215_NUM];
+static void usb_pc_arm_hold_now_prototype(void);
+uint8_t usb_pc_arm_hold_now(void);
+static int16_t sts3215_consist_err(uint8_t i) { (void)i; return 0; }
+static int sts3215_get_deg(uint8_t i, float *out) {
+    if ((int)i == read_fail_idx) return -1;
+    *out=current_deg[i]; return 0;
+}
+static int sts3215_goto_deg(uint8_t i, float deg, uint16_t speed, uint8_t acc) {
+    (void)speed; (void)acc; goto_goal[i]=deg; ++goto_count; return 0;
+}
+static void usb_pc_send_report(void) { ++report_count; }
+static void usb_pc_rx_stream_feed(const usb_cdc_rx_event_t *event) { (void)event; }
+uint8_t usb_pc_arm_write_apply(void);
+void usb_pc_service(void);
+static void feed_frame(const uint8_t *p, size_t n, uint32_t tick) {
+    fake_tick=tick;
+    memcpy(USB_Received_Data,p,n);
+    USB_Received_Len=(uint32_t)n;
+    USB_Data_Ready_Flag=1u;
+    s_rx_frame_tick_ms=tick;
+    s_rx_frame_tick_valid=1u;
+    usb_pc_handle_rx();
+    s_rx_frame_tick_valid=0u;
+}
+static void test_init(void) {
+    memset(USB_Received_Data,0,sizeof USB_Received_Data);
+    memset((void *)usb_pc_target_deg,0,sizeof usb_pc_target_deg);
+    memset((void *)usb_pc_soft_min_deg,0,sizeof usb_pc_soft_min_deg);
+    memset((void *)usb_pc_soft_max_deg,0,sizeof usb_pc_soft_max_deg);
+    memset((void *)usb_pc_last_write_deg,0,sizeof usb_pc_last_write_deg);
+    memset(s_stall_ep,0,sizeof s_stall_ep); memset(s_stalled,0,sizeof s_stalled);
+    memset(s_stall_ref_deg,0,sizeof s_stall_ref_deg); memset(s_stall_tgt_deg,0,sizeof s_stall_tgt_deg);
+    memset(s_stall_ref_ms,0,sizeof s_stall_ref_ms); memset(s_stall_ms,0,sizeof s_stall_ms);
+    memset(current_deg,0,sizeof current_deg); memset(goto_goal,0,sizeof goto_goal);
+    USB_Received_Len=0u; USB_Data_Ready_Flag=0u;
+    usb_pc_rx_bad_cnt=usb_pc_rx_cnt=usb_pc_last_id=0u;
+    usb_pc_target_flag=usb_pc_hold_req=0u;
+    usb_pc_beep_req=usb_pc_beep_code=usb_pc_beep_repeat=usb_pc_beep_drive=0u;
+    usb_pc_enable_req=-1; s_last_target_ms=s_rx_frame_tick_ms=0u; s_rx_frame_tick_valid=0u;
+    usb_pc_tick=0u; s_last_report_ms=0u; usb_pc_write_timeout_ms=200u; usb_pc_report_ms=10000u;
+    usb_pc_write_stale_cnt=usb_pc_write_reject_cnt=usb_pc_consist_err_cnt=0u;
+    usb_pc_write_stall_cnt=usb_pc_stall_unload_cnt=usb_pc_stall_retry_cnt=0u;
+    usb_pc_write_stall_skip_cnt=usb_pc_write_cnt=usb_pc_hold_cnt=0u;
+    usb_pc_consist_err_ticks=0.0f; usb_pc_consist_tol_ticks=50.0f;
+    usb_pc_write_max_joints=7u; usb_pc_stall_unload=1u;
+    usb_pc_write_limit_deg=10.0f; usb_pc_write_eps_deg=0.1f;
+    usb_pc_stall_eps_deg=0.3f; usb_pc_stall_retry_deg=3.0f;
+    usb_pc_stall_window_ms=0u; usb_pc_stall_retry_ms=1000u;
+    usb_pc_write_speed=170u; usb_pc_write_acc=0u; usb_pc_last_write_idx=0u;
+    sts3215_locked=1u; fake_tick=0u; goto_count=report_count=0u; read_fail_idx=-1;
+    s_usb_pc_rx_epoch=1u; s_last_report_ms=0u;
+    memset(&s_usb_pc_rx_stream,0,sizeof s_usb_pc_rx_stream);
+    for (unsigned i=0;i<STS3215_NUM;i++) {
+        usb_pc_soft_min_deg[i]=-90.0f; usb_pc_soft_max_deg[i]=90.0f;
+    }
+}
+"""
+    body = f"""
+int main(void) {{
+    const uint8_t target[] = {{{",".join(map(str, target))}}};
+    const uint8_t hold[] = {{{",".join(map(str, hold))}}};
+    test_init();
+    feed_frame(target,sizeof target,1000u);
+    assert(usb_pc_target_flag==1u && s_last_target_ms==1000u);
+    assert(usb_pc_target_deg[0]>9.9f && usb_pc_target_deg[0]<10.1f);
+
+    /* AlgorithmTask calls service then write_apply. At exactly 200 ms the
+       existing strict '>' timeout has not expired, so a fresh target may apply. */
+    fake_tick=1200u; s_last_report_ms=1200u;
+    usb_pc_service();
+    assert(usb_pc_arm_write_apply()==1u);
+    assert(goto_count==1u && goto_goal[0]>9.9f && goto_goal[0]<10.1f);
+    assert(usb_pc_target_flag==1u && usb_pc_hold_cnt==0u && usb_pc_hold_req==0u);
+
+    /* At 201 ms, service ends the stall round and write_apply suppresses new
+       goals. It does NOT synthesize HOLD, clear target authorization, or write
+       the servo's current position. */
+    s_stall_ep[0]=1u;
+    fake_tick=1201u; s_last_report_ms=1201u;
+    usb_pc_service();
+    assert(s_stall_ep[0]==0u);
+    assert(usb_pc_arm_write_apply()==0u);
+    assert(goto_count==1u);
+    assert(usb_pc_target_flag==1u && usb_pc_hold_req==0u && usb_pc_hold_cnt==0u);
+    assert(usb_pc_write_stale_cnt>0u);
+    assert(usb_pc_target_deg[0]>9.9f && usb_pc_target_deg[0]<10.1f);
+
+    /* A real 0x63 frame is only a request until service consumes it. */
+    for (unsigned i=0;i<STS3215_NUM;i++) current_deg[i]=(float)(i+1u)*1.25f;
+    feed_frame(hold,sizeof hold,1300u);
+    assert(usb_pc_hold_req==1u && usb_pc_target_flag==1u);
+    goto_count=0u; fake_tick=1300u; s_last_report_ms=1300u;
+    usb_pc_service();
+    assert(usb_pc_hold_req==0u && usb_pc_target_flag==0u && s_last_target_ms==0u);
+    assert(usb_pc_hold_cnt==1u && goto_count==STS3215_NUM);
+    for (unsigned i=0;i<STS3215_NUM;i++) {
+        assert(goto_goal[i]>current_deg[i]-0.0001f && goto_goal[i]<current_deg[i]+0.0001f);
+        assert(usb_pc_target_deg[i]>current_deg[i]-0.0001f &&
+               usb_pc_target_deg[i]<current_deg[i]+0.0001f);
+    }
+    unsigned after_hold=goto_count;
+    assert(usb_pc_arm_write_apply()==0u && goto_count==after_hold);
+
+    /* If one encoder read fails, HOLD skips that axis rather than blind-writing,
+       but still invalidates the stale target authorization. */
+    test_init();
+    for (unsigned i=0;i<STS3215_NUM;i++) current_deg[i]=(float)(i+1u)*0.5f;
+    feed_frame(target,sizeof target,2000u);
+    read_fail_idx=3;
+    feed_frame(hold,sizeof hold,2010u);
+    fake_tick=2010u; s_last_report_ms=2010u;
+    usb_pc_service();
+    assert(usb_pc_hold_req==0u && usb_pc_target_flag==0u && usb_pc_hold_cnt==1u);
+    assert(goto_count==STS3215_NUM-1u);
+    puts("leader: production 0x61 parser -> 200ms service/write gate -> explicit 0x63 HOLD current-position writes PASS");
+    return 0;
+}}
+"""
+    c_source = preamble + "\n" + functions + "\n" + body
+    with tempfile.TemporaryDirectory() as d:
+        cfile = Path(d) / "leader_timeout_hold.c"
+        exe = Path(d) / "leader_timeout_hold"
+        cfile.write_text(c_source, encoding="utf-8")
+        subprocess.run(
+            ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+             "-fsanitize=undefined", "-fno-sanitize-recover=all",
+             str(cfile), "-o", str(exe), "-lm"],
+            check=True,
+        )
+        subprocess.run([str(exe)], check=True)
+
+
 def main():
     checked_head(vehicle, VEHICLE_SHA)
     checked_head(leader, LEADER_SHA)
@@ -802,6 +1045,7 @@ def main():
         test_leader_queue(root)
         test_vehicle_queue_and_stream(root)
         test_vehicle_downstream_hold(root, vehicle)
+        test_leader_timeout_hold(root, leader)
         test_vehicle_queue_watchdog(root)
         test_cdc_dtr_control(root, vehicle, "vehicle")
         test_cdc_dtr_control(root, leader, "leader")
