@@ -18,8 +18,15 @@ class Port:
         self.overlap=False
         self.writing=False
         self.flushes=0
-    def reset_input_buffer(self): pass
-    def reset_output_buffer(self): pass
+        self.reset_input_calls=0
+        self.reset_output_calls=0
+        self.reset_fail=False
+    def reset_input_buffer(self):
+        self.reset_input_calls += 1
+        if self.reset_fail: raise OSError("input buffer reset unsupported")
+    def reset_output_buffer(self):
+        self.reset_output_calls += 1
+        if self.reset_fail: raise OSError("output buffer reset unsupported")
     @property
     def in_waiting(self):
         if self.rx_fail: raise OSError("RX failed")
@@ -72,6 +79,8 @@ def rejected(fn):
 
 for mode in ("short","zero","none","error"):
     l,p=make()
+    check(p.reset_input_calls==1 and p.reset_output_calls==1,
+          mode+" new session clears RX and TX buffers before reader starts")
     p.rx.extend(FRAME)
     assert wait_for(lambda:l.latest(ID_LEADER_UP) is not None)
     p.mode=mode
@@ -192,6 +201,16 @@ try:
 finally:
     threading.Thread.start=original_start
     serial.Serial=Port
+
+# A new session must fail closed if either driver buffer cannot be cleared.
+created=[]
+def reset_failure_factory(**kw):
+    p=Port(**kw);p.reset_fail=True;created.append(p);return p
+serial.Serial=reset_failure_factory
+check(rejected(lambda:SerialLink("NO_HARDWARE")),"buffer reset failure refuses new session")
+check(len(created)==1 and not created[0].is_open,
+      "buffer reset failure closes the just-opened descriptor")
+serial.Serial=Port
 
 # Exercise the real pyserial driver through an OS pseudoterminal on Linux.
 # A PTY is not a USB CDC device; this checks OS serial I/O only.
