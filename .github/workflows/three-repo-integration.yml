@@ -1,4 +1,4 @@
-name: Pinned three-repository host integration
+name: Pinned multi-repository host integration
 on:
   push:
   pull_request:
@@ -25,6 +25,12 @@ jobs:
           ref: 18a3e885fb014a6a73af05ae6b5c59cbbc2aef5d
           path: leader
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: o0yangsun/EnginerrUp
+          ref: a6c3823113e779410baf28fb04abbbf77cc2a526
+          path: engineerup
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -34,6 +40,7 @@ jobs:
           git -C python rev-parse HEAD
           git -C vehicle rev-parse HEAD
           git -C leader rev-parse HEAD
+          git -C engineerup rev-parse HEAD
           cc --version
       - name: Run pinned firmware host regressions
         run: |
@@ -56,3 +63,6 @@ jobs:
       - name: Run cross-language integration
         working-directory: python
         run: python examples/selftest_three_repo_integration.py ../vehicle ../leader
+      - name: Run EnginerrUp shared endpoint compatibility
+        working-directory: python
+        run: python examples/selftest_engineerup_compat.py ../engineerup ../vehicle
