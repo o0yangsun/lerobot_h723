@@ -1,3 +1,7 @@
+[![Hardware-free checks](https://github.com/o0yangsun/lerobot_h723/actions/workflows/ci.yml/badge.svg?branch=docs%2Fopen-source-readiness)](https://github.com/o0yangsun/lerobot_h723/actions/workflows/ci.yml)
+
+[English overview](README.en.md) | [Apache-2.0](LICENSE) | [Contributing](CONTRIBUTING.md)
+
 # lerobot_arm_h723
 
 让 **LeRobot** 驱动「自定义控制器（主臂）+ 车端（从臂）」的中间层。
